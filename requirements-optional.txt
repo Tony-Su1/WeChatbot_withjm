@@ -1,0 +1,8 @@
+# Optional features. Installation failures do not block the control panel or core Bot.
+
+# OCR for scanned and image-only PDF files.
+rapidocr-onnxruntime
+
+# Hidden JM search/download feature and PDF assembly.
+jmcomic==2.6.20
+img2pdf

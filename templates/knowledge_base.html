@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>知识库管理</title>
+    <style>
+        body {
+            margin: 0;
+            background: #f6f7f9;
+            color: #1f2933;
+            font-family: Arial, "Microsoft YaHei", sans-serif;
+        }
+        .topbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 14px 24px;
+            background: #fff;
+            border-bottom: 1px solid #e5e7eb;
+            position: sticky;
+            top: 0;
+            z-index: 10;
+        }
+        h1 {
+            margin: 0;
+            font-size: 20px;
+        }
+        h2 {
+            margin: 0 0 14px;
+            font-size: 17px;
+        }
+        .nav-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+        }
+        a.button, button {
+            display: inline-block;
+            border: 0;
+            border-radius: 4px;
+            padding: 9px 13px;
+            background: #0f766e;
+            color: #fff;
+            text-decoration: none;
+            font-size: 14px;
+            cursor: pointer;
+        }
+        a.button.secondary, button.secondary {
+            background: #3b82f6;
+        }
+        button.danger {
+            background: #b91c1c;
+        }
+        .page {
+            display: flex;
+            flex-direction: column;
+            padding: 22px 24px 32px;
+        }
+        .section {
+            margin-bottom: 22px;
+            padding: 18px;
+            background: #fff;
+            border: 1px solid #e5e7eb;
+            border-radius: 6px;
+        }
+        .section-upload {
+            order: 1;
+        }
+        .section-ocr {
+            order: 2;
+        }
+        .section-index {
+            order: 3;
+        }
+        .section-search {
+            order: 4;
+        }
+        .section-docs {
+            order: 5;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 12px;
+        }
+        label {
+            display: block;
+            margin-bottom: 6px;
+            color: #475569;
+            font-size: 13px;
+        }
+        input, select {
+            box-sizing: border-box;
+            width: 100%;
+            padding: 9px 10px;
+            border: 1px solid #cfd6df;
+            border-radius: 4px;
+            font-size: 14px;
+            background: #fff;
+        }
+        .form-actions {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            margin-top: 14px;
+        }
+        .muted {
+            color: #64748b;
+            font-size: 13px;
+        }
+        .badge {
+            display: inline-block;
+            padding: 3px 7px;
+            border-radius: 999px;
+            background: #ccfbf1;
+            color: #0f766e;
+            font-size: 12px;
+            white-space: nowrap;
+        }
+        .badge.off {
+            background: #e5e7eb;
+            color: #475569;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background: #fff;
+            border: 1px solid #e5e7eb;
+        }
+        th, td {
+            padding: 11px 12px;
+            border-bottom: 1px solid #edf0f3;
+            text-align: left;
+            vertical-align: top;
+            font-size: 14px;
+        }
+        th {
+            background: #f9fafb;
+            color: #475569;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .actions {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .actions form {
+            margin: 0;
+        }
+        .search {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+        .result {
+            padding: 13px 0;
+            border-bottom: 1px solid #edf0f3;
+        }
+        .result:last-child {
+            border-bottom: 0;
+        }
+        .snippet {
+            margin-top: 6px;
+            line-height: 1.6;
+            white-space: pre-wrap;
+        }
+        .empty {
+            border: 1px dashed #cfd6df;
+            padding: 22px;
+            color: #64748b;
+            text-align: center;
+            background: #fff;
+        }
+        .stats {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 12px;
+        }
+        .stat {
+            padding: 8px 10px;
+            border: 1px solid #d9e2e7;
+            border-radius: 4px;
+            background: #f8fafc;
+            font-size: 13px;
+        }
+        .debug-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 8px;
+            margin: 10px 0 12px;
+        }
+        .debug-box {
+            padding: 9px 10px;
+            border: 1px solid #d9e2e7;
+            border-radius: 4px;
+            background: #f8fafc;
+            font-size: 13px;
+        }
+        .debug-context {
+            max-height: 260px;
+            overflow: auto;
+            padding: 10px;
+            border: 1px solid #d9e2e7;
+            border-radius: 4px;
+            background: #0f172a;
+            color: #e2e8f0;
+            white-space: pre-wrap;
+            line-height: 1.55;
+            font-size: 12px;
+        }
+        .upload-progress {
+            display: none;
+            margin-top: 14px;
+            padding: 12px;
+            border: 1px solid #d9e2e7;
+            border-radius: 4px;
+            background: #f8fafc;
+        }
+        .upload-progress.active {
+            display: block;
+        }
+        .progress-row {
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+            margin-bottom: 8px;
+            color: #475569;
+            font-size: 13px;
+        }
+        .progress-track {
+            height: 10px;
+            overflow: hidden;
+            border-radius: 999px;
+            background: #e5e7eb;
+        }
+        .progress-fill {
+            width: 0%;
+            height: 100%;
+            border-radius: inherit;
+            background: #0f766e;
+            transition: width .2s ease;
+        }
+        .progress-error .progress-fill {
+            background: #b91c1c;
+        }
+        @media (max-width: 900px) {
+            .topbar {
+                align-items: flex-start;
+                flex-direction: column;
+                gap: 12px;
+            }
+            .grid {
+                grid-template-columns: 1fr;
+            }
+            .search {
+                flex-direction: column;
+            }
+            .debug-grid {
+                grid-template-columns: 1fr;
+            }
+            table {
+                display: block;
+                overflow-x: auto;
+                white-space: nowrap;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="topbar">
+        <h1>知识库管理</h1>
+        <div class="nav-actions">
+            <a class="button secondary" href="{{ url_for('index', skipped='true') }}">返回配置</a>
+        </div>
+    </div>
+
+    <main class="page">
+        <section class="section section-index">
+            <h2>索引状态</h2>
+            <div class="stats">
+                <div class="stat">资料 {{ index_stats.documents }}</div>
+                <div class="stat">片段 {{ index_stats.chunks }}</div>
+                <div class="stat">Tags {{ index_stats.tags }}</div>
+                <div class="stat">索引项 {{ index_stats.terms }}</div>
+                <div class="stat">唯一词 {{ index_stats.unique_terms }}</div>
+            </div>
+            <form method="post" action="{{ url_for('rebuild_knowledge_index') }}">
+                <button type="submit">重建索引</button>
+                <span class="muted">上传新资料会自动建索引；旧资料或规则调整后可手动重建。</span>
+            </form>
+        </section>
+
+        <section class="section section-ocr">
+            <h2>图片 PDF OCR</h2>
+            <form method="post" action="{{ url_for('save_knowledge_settings') }}">
+                <div class="grid">
+                    <div>
+                        <label>启用 OCR</label>
+                        <select name="ENABLE_KNOWLEDGE_OCR">
+                            <option value="on" {% if config.ENABLE_KNOWLEDGE_OCR | default(false) %}selected{% endif %}>启用</option>
+                            <option value="" {% if not (config.ENABLE_KNOWLEDGE_OCR | default(false)) %}selected{% endif %}>关闭</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label>最大 OCR 页数</label>
+                        <input type="number" name="KNOWLEDGE_OCR_MAX_PAGES" min="1" step="1" value="{{ config.KNOWLEDGE_OCR_MAX_PAGES | default(20) }}">
+                    </div>
+                    <div>
+                        <label>渲染 DPI</label>
+                        <input type="number" name="KNOWLEDGE_OCR_DPI" min="120" max="300" step="10" value="{{ config.KNOWLEDGE_OCR_DPI | default(200) }}">
+                    </div>
+                    <div>
+                        <label>低于多少字尝试 OCR</label>
+                        <input type="number" name="KNOWLEDGE_OCR_MIN_TEXT_CHARS" min="0" step="1" value="{{ config.KNOWLEDGE_OCR_MIN_TEXT_CHARS | default(30) }}">
+                    </div>
+                </div>
+                <div class="form-actions">
+                    <button type="submit">保存 OCR 设置</button>
+                    <span class="muted">当前：{{ '已启用' if config.ENABLE_KNOWLEDGE_OCR | default(false) else '未启用' }}。修改后先保存，再上传图片型 PDF。</span>
+                    {% if config.LOW_RESOURCE_MODE | default(true) %}
+                    <span class="muted">低配模式已启用：实际 OCR 最多 8 页，DPI 最高 150。</span>
+                    {% endif %}
+                </div>
+            </form>
+        </section>
+
+        <section class="section section-upload">
+            <h2>上传资料</h2>
+            <form id="knowledgeUploadForm" method="post" action="{{ url_for('upload_knowledge_file') }}" enctype="multipart/form-data">
+                <div class="grid">
+                    <div>
+                        <label>资料文件</label>
+                        <input type="file" name="knowledge_file" accept=".pdf,.docx,.xlsx,.txt,.md" required>
+                    </div>
+                    <div>
+                        <label>知识库分类</label>
+                        <input type="text" name="collection" value="个人资料">
+                    </div>
+                    <div>
+                        <label>文件 Tags</label>
+                        <input type="text" name="tags" placeholder="多个 tag 用逗号分隔，例如：行情, 项目, 说明书">
+                    </div>
+                    <div>
+                        <label>标题</label>
+                        <input type="text" name="title" placeholder="不填则使用文件名">
+                    </div>
+                    <div>
+                        <label>主题/对象</label>
+                        <input type="text" name="product_name" placeholder="例如：产品名称、项目名称">
+                    </div>
+                    <div>
+                        <label>版本</label>
+                        <input type="text" name="version" placeholder="例如：2026版">
+                    </div>
+                    <div>
+                        <label>生效日期</label>
+                        <input type="date" name="effective_date">
+                    </div>
+                    <div>
+                        <label>可信级别</label>
+                        <select name="trusted_level">
+                            <option value="正式资料">正式资料</option>
+                            <option value="培训资料">培训资料</option>
+                            <option value="草稿待确认">草稿待确认</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-actions">
+                    <button id="knowledgeUploadButton" type="submit">上传并入库</button>
+                    <span class="muted">支持 PDF、DOCX、XLSX、TXT、MD；图片型 PDF 需要先在本页启用 OCR。</span>
+                </div>
+            </form>
+            <div id="knowledgeUploadProgress" class="upload-progress" aria-live="polite">
+                <div class="progress-row">
+                    <span id="knowledgeUploadMessage">准备上传</span>
+                    <span id="knowledgeUploadPercent">0%</span>
+                </div>
+                <div class="progress-track">
+                    <div id="knowledgeUploadBar" class="progress-fill"></div>
+                </div>
+                <div id="knowledgeUploadDetail" class="muted" style="margin-top:8px;"></div>
+            </div>
+        </section>
+
+        <section class="section section-search">
+            <h2>检索测试</h2>
+            <form class="search" method="get" action="{{ url_for('knowledge_page') }}">
+                <input type="text" name="q" value="{{ query }}" placeholder="输入项目名称、规则、数据或其他关键词">
+                <button type="submit">搜索</button>
+            </form>
+            {% if debug_info %}
+            <div class="debug-grid">
+                <div class="debug-box">知识库：{{ '启用' if debug_info.knowledge_enabled else '停用' }}</div>
+                <div class="debug-box">触发：{{ '强制查' if debug_info.force_knowledge else ('自动查' if debug_info.auto_search else '不自动') }}</div>
+                <div class="debug-box">采用：{{ '会用知识库' if debug_info.will_use_knowledge else '不会采用' }}</div>
+                <div class="debug-box">命中：{{ debug_info.hit_count }} / top {{ debug_info.top_k }}，阈值 {{ debug_info.min_score }}</div>
+            </div>
+            <div class="muted">核心词：{{ debug_info.core_terms | join(', ') if debug_info.core_terms else '-' }}</div>
+            <div class="muted">检索词：{{ debug_info.query_terms | join(', ') if debug_info.query_terms else '-' }}</div>
+            {% if debug_info.context_preview %}
+                <div class="muted" style="margin-top:10px;">模型上下文预览，{{ debug_info.context_chars }} / {{ debug_info.max_context_chars }} 字：</div>
+                <pre class="debug-context">{{ debug_info.context_preview }}</pre>
+            {% endif %}
+            {% endif %}
+            {% if query and results %}
+                {% for item in results %}
+                <div class="result">
+                    <div>
+                        {% if item.source_ref %}<span class="badge">{{ item.source_ref }}</span>{% endif %}
+                        <span class="badge">{{ item.collection }}</span>
+                        {% if item.tags %}<span class="badge">{{ item.tags }}</span>{% endif %}
+                        <strong>{{ item.title }}</strong>
+                        <span class="muted">得分 {{ item.score }}{% if item.coverage is defined %} · 覆盖 {{ item.coverage }}{% endif %}{% if item.page_number %} · 第 {{ item.page_number }} 页{% endif %}</span>
+                    </div>
+                    {% if item.matched_terms %}
+                    <div class="muted">命中词：{{ item.matched_terms }}</div>
+                    {% endif %}
+                    <div class="snippet">{{ item.snippet or item.content[:420] }}{% if not item.snippet and item.content|length > 420 %}...{% endif %}</div>
+                </div>
+                {% endfor %}
+            {% elif query %}
+                <div class="empty">没有检索到匹配片段。</div>
+            {% else %}
+                <div class="muted">上传资料后，可先在这里测试机器人能否搜到相关条款。</div>
+            {% endif %}
+        </section>
+
+        <section class="section section-docs">
+            <h2>资料列表</h2>
+            {% if docs %}
+            <table>
+                <thead>
+                    <tr>
+                        <th>标题</th>
+                        <th>分类</th>
+                        <th>Tags</th>
+                        <th>产品</th>
+                        <th>版本</th>
+                        <th>语言解读</th>
+                        <th>OCR</th>
+                        <th>片段</th>
+                        <th>索引项</th>
+                        <th>状态</th>
+                        <th>更新时间</th>
+                        <th>操作</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for doc in docs %}
+                    <tr>
+                        <td>
+                            <strong>{{ doc.title }}</strong>
+                            <div class="muted">{{ doc.source_filename }}</div>
+                        </td>
+                        <td>{{ doc.collection }}</td>
+                        <td>
+                            <form method="post" action="{{ url_for('update_knowledge_document_tags', document_id=doc.id) }}">
+                                <input type="text" name="tags" value="{{ doc.tags or '' }}" placeholder="多个 tag 用逗号分隔">
+                                <button class="secondary" type="submit" style="margin-top:6px;">保存</button>
+                            </form>
+                        </td>
+                        <td>{{ doc.product_name or '-' }}</td>
+                        <td>{{ doc.version or '-' }}</td>
+                        <td>
+                            <span class="badge">{{ doc.dominant_language or '未统计' }}</span>
+                            {% if doc.language_summary %}
+                                <div class="muted">{{ doc.language_summary }}</div>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <span class="badge">{{ doc.ocr_status or '未使用' }}</span>
+                            {% if doc.ocr_page_count %}
+                                <div class="muted">{{ doc.ocr_page_count }} 页 / {{ doc.ocr_char_count }} 字</div>
+                            {% endif %}
+                        </td>
+                        <td>{{ doc.chunk_count }}</td>
+                        <td>{{ doc.index_terms or 0 }}</td>
+                        <td>
+                            {% if doc.enabled %}
+                                <span class="badge">启用</span>
+                            {% else %}
+                                <span class="badge off">停用</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ doc.updated_at }}</td>
+                        <td>
+                            <div class="actions">
+                                <form method="post" action="{{ url_for('toggle_knowledge_document', document_id=doc.id) }}">
+                                    <button class="secondary" type="submit">{{ '停用' if doc.enabled else '启用' }}</button>
+                                </form>
+                                <form method="post" action="{{ url_for('delete_knowledge_document', document_id=doc.id) }}" onsubmit="return confirm('确定删除这份知识库资料吗？');">
+                                    <button class="danger" type="submit">删除</button>
+                                </form>
+                            </div>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <div class="empty">还没有知识库资料。</div>
+            {% endif %}
+        </section>
+    </main>
+    <script>
+        (function () {
+            var form = document.getElementById('knowledgeUploadForm');
+            if (!form || !window.fetch) {
+                return;
+            }
+            var button = document.getElementById('knowledgeUploadButton');
+            var panel = document.getElementById('knowledgeUploadProgress');
+            var bar = document.getElementById('knowledgeUploadBar');
+            var percent = document.getElementById('knowledgeUploadPercent');
+            var message = document.getElementById('knowledgeUploadMessage');
+            var detail = document.getElementById('knowledgeUploadDetail');
+            var pollTimer = null;
+
+            function setProgress(value, text, extra, isError) {
+                var safeValue = Math.max(0, Math.min(100, parseInt(value || 0, 10)));
+                panel.classList.add('active');
+                panel.classList.toggle('progress-error', !!isError);
+                bar.style.width = safeValue + '%';
+                percent.textContent = safeValue + '%';
+                message.textContent = text || '正在处理';
+                detail.textContent = extra || '';
+            }
+
+            function stopPolling() {
+                if (pollTimer) {
+                    clearTimeout(pollTimer);
+                    pollTimer = null;
+                }
+            }
+
+            function pollJob(jobId) {
+                fetch('{{ url_for("knowledge_upload_status", job_id="__JOB_ID__") }}'.replace('__JOB_ID__', jobId), {
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                })
+                    .then(function (response) {
+                        if (!response.ok) {
+                            throw new Error('无法读取上传进度');
+                        }
+                        return response.json();
+                    })
+                    .then(function (job) {
+                        var extra = '';
+                        if (job.total_pages) {
+                            extra = 'PDF 页面 ' + (job.current_page || 0) + '/' + job.total_pages;
+                            if (job.ocr_page_count) {
+                                extra += '，OCR 已识别 ' + job.ocr_page_count + ' 页';
+                            }
+                        }
+                        if (job.status === 'error') {
+                            setProgress(job.progress || 100, job.error || job.message || '上传失败', extra, true);
+                            if (button) button.disabled = false;
+                            stopPolling();
+                            return;
+                        }
+                        setProgress(job.progress || 0, job.message || '正在处理', extra, false);
+                        if (job.status === 'done') {
+                            stopPolling();
+                            setTimeout(function () {
+                                window.location.href = '{{ url_for("knowledge_page") }}';
+                            }, 700);
+                            return;
+                        }
+                        pollTimer = setTimeout(function () { pollJob(jobId); }, 800);
+                    })
+                    .catch(function (error) {
+                        setProgress(100, error.message || '上传失败', '', true);
+                        if (button) button.disabled = false;
+                        stopPolling();
+                    });
+            }
+
+            form.addEventListener('submit', function (event) {
+                event.preventDefault();
+                stopPolling();
+                if (button) button.disabled = true;
+                setProgress(3, '正在上传文件', '', false);
+                fetch(form.action, {
+                    method: 'POST',
+                    body: new FormData(form),
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                })
+                    .then(function (response) {
+                        return response.json().then(function (data) {
+                            if (!response.ok) {
+                                throw new Error(data.error || '上传失败');
+                            }
+                            return data;
+                        });
+                    })
+                    .then(function (data) {
+                        setProgress(8, '文件已上传，等待解析', '', false);
+                        pollJob(data.job_id);
+                    })
+                    .catch(function (error) {
+                        setProgress(100, error.message || '上传失败', '', true);
+                        if (button) button.disabled = false;
+                    });
+            });
+        })();
+    </script>
+</body>
+</html>

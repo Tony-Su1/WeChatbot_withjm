@@ -1,269 +1,135 @@
-# WeChatbot_withjm
+# WeChatbot Lite
 
-A Windows-based WeChat AI automation bot extended from
-[WeChatBot_WXAUTO_SE](https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE).
-It improves compatibility with newer OpenAI GPT APIs, supports hot-reloadable
-prompts, and integrates a JM download service based on
-[JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python).
+WeChatbot Lite 是一个运行在 Windows 本机的个人微信 AI 助手。它使用仓库自带的微信控制层，提供消息监听、模型回复、知识库、提醒、图片识别、联网搜索、隐藏 JM 工具和本地通知接口。
 
-This project is intended for personal learning, LLM application experiments,
-WeChat automation research, and portfolio demonstration.
+项目基于 [KouriChat/KouriChat](https://github.com/KouriChat/KouriChat) 二次开发，当前 GitHub 仓库仍为 [Tony-Su1/WeChatbot_withjm](https://github.com/Tony-Su1/WeChatbot_withjm)。
 
-## Project Overview
+## 主要能力
 
-The upstream project provides local WeChat automation, a Web UI, private and
-group chat replies, prompt-based personas, memory, reminders, and LLM-powered
-responses. This repository extends it in three main directions:
+- 仓库自带的 Windows 微信控制层，不需要额外的微信自动化私有包或设备授权服务。
+- 私聊与群聊监听，支持群聊开头关键词、@ 提及和按聊天启停监听。
+- OpenAI 与兼容 Chat Completions 接口，支持独立的聊天、辅助、图片和联网模型配置。
+- Prompt、短期上下文、核心记忆和主动消息。
+- PDF、DOCX、XLSX、TXT、Markdown 本地知识库，支持 Tag 权限范围和可选 OCR。
+- 定时提醒与持久化本地通知队列。
+- 隐藏的 JM 搜索、排行、推荐和下载能力。
+- 本地 Web 控制面板，默认地址 `http://127.0.0.1:5000/`。
 
-1. Improved compatibility with newer OpenAI GPT APIs, including GPT-5 models.
-2. Hot-reloadable prompts for faster persona and prompt iteration.
-3. A custom `jm_download_service.py` module for message-triggered PDF tasks.
+## 运行要求
 
-The goal is to preserve the original bot architecture while turning it into a
-more flexible AI assistant and local task-automation entry point.
+- Windows 10 或 Windows 11
+- 64 位 Python 3.9-3.12
+- 已登录的 Windows 微信客户端
+- 至少一个自行配置的模型 API Key
 
-## Main Features
+当前控制层主要针对微信 4.x 桌面端验证。界面更新可能改变 UI Automation 结构，升级微信后建议先运行 `TestNativeWechat.bat`。
 
-### WeChat AI Auto Reply
+## 快速开始
 
-- Monitors PC WeChat messages automatically.
-- Supports private chats and group chats.
-- Supports group mention and keyword triggers.
-- Assigns different prompts and personas to different users or groups.
-- Preserves multi-turn conversation and memory behavior from the upstream project.
+1. 下载或克隆仓库。
+2. 打开并登录微信，保持微信主窗口可用。
+3. 双击 `Run.bat`。
+4. 浏览器打开控制面板后，填写模型 API、Prompt 和监听对象。
+5. 保存配置并点击“启动 Bot”。
 
-### Improved OpenAI API Compatibility
+`Run.bat` 只在依赖缺失时从 Python 包索引安装依赖。项目自动更新已禁用，启动时不会连接原项目的更新节点。
 
-- Supports OpenAI and OpenAI-compatible API endpoints.
-- Handles GPT-5 token parameter differences.
-- Improves model-switching stability.
-- Keeps the integration ready for newer compatible model providers.
+也可以手动安装：
 
-### Hot-Reloadable Prompts
-
-- Updates prompt rules without fully restarting the bot.
-- Speeds up persona testing and prompt engineering.
-- Supports long-running assistant scenarios.
-- Provides a foundation for multi-persona prompt management.
-
-### JM Download Service
-
-The custom `jm_download_service.py` module uses
-[JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python)
-to download an album, generate a PDF, and return it through WeChat.
-
-Trigger formats:
-
-```text
-Group chat: @BotName jm123456
-Private chat: jm123456
-```
-
-The command is matched strictly. Extra text does not trigger a download.
-
-> This feature is for personal learning and local experimentation. Users are
-> responsible for complying with local laws, age requirements, platform rules,
-> and copyright restrictions.
-
-### Web UI Configuration
-
-- Local browser-based configuration interface.
-- User and group management.
-- Prompt and persona management.
-- Runtime logs and bot controls.
-
-### Additional Message Features
-
-- Text, image, emoji, voice transcription, and link handling.
-- Emotional-style replies and optional emoji sending.
-- Message merging and simulated reply delays.
-- Reminders, memory summaries, and scheduled tasks.
-
-## Changes from the Upstream Project
-
-| Module | Upstream | This repository |
-| --- | --- | --- |
-| WeChat automation | Supported | Preserved |
-| Private/group replies | Supported | Preserved and stabilized |
-| Web UI | Supported | Preserved |
-| OpenAI API calls | Partial newer-model support | Improved GPT-5 compatibility |
-| Prompt updates | Usually require restart | Hot-reload support |
-| External task services | Not included | JM download/PDF service |
-| Project direction | AI chatbot | AI chat and task automation |
-
-## Tech Stack
-
-- Python
-- Windows UI automation
-- PC WeChat
-- OpenAI-compatible APIs
-- Flask Web UI
-- Prompt and persona management
-- External Python service integration
-
-## Project Structure
-
-```text
-WeChatbot_withjm/
-|-- bot.py                     # Main bot runtime
-|-- config.py                  # Main configuration
-|-- config_editor.py           # Web UI configuration editor
-|-- jm_download_service.py     # JM download and PDF service
-|-- Run.bat                    # Windows startup script
-|-- requirements.txt           # Python dependencies
-|-- .env.example               # Environment variable names
-|-- prompts/                   # Prompt/persona examples
-|-- emojis/                    # Emoji resources
-|-- templates/                 # Web UI templates
-|-- Demo_Image/                # Demo images
-|-- CHANGELOG.md
-|-- DEPENDENCIES.txt
-|-- LICENSE
-`-- README.md
-```
-
-## Requirements
-
-Recommended environment:
-
-- Windows 11
-- Python 3.9-3.12
-- PC WeChat 4.1.2 matching the bundled automation library
-- `pip`
-- A valid OpenAI or OpenAI-compatible API key
-
-The bundled `wxautox4_wechatbot` wheel is not committed to this repository.
-You must provide a compatible authorized wheel or replace it with a compatible
-automation implementation.
-
-## Quick Start
-
-### 1. Clone the repository
-
-```bat
-git clone https://github.com/Tony-Su1/WeChatbot_withjm.git
-cd WeChatbot_withjm
-```
-
-### 2. Install dependencies
-
-```bat
+```powershell
 python -m pip install -r requirements.txt
+python -m pip install -r requirements-optional.txt
+python config_editor.py
 ```
 
-The original Windows package can also use:
+`requirements-optional.txt` 包含 OCR 与 JM 依赖；安装失败不会阻止控制面板和基础聊天功能启动。
 
-```bat
-Run.bat
+## 配置与隐私
+
+建议使用环境变量保存密钥：
+
+```powershell
+setx OPENAI_API_KEY "your-api-key"
+setx WECHATBOT_NOTIFICATION_TOKEN "your-random-local-token"
 ```
 
-### 3. Configure the API key
+也可以在控制面板中填写。真实密钥、聊天记录、Prompt、记忆、知识库原文件、数据库和下载内容均已排除在 Git 跟踪之外。
 
-`config.py` reads the OpenAI API key from the Windows environment:
+首次使用需要在“用户与权限”中添加准确的微信聊天名称，并为它选择一个 Prompt。可从 `prompts/example.md` 开始修改。
 
-```bat
-setx OPENAI_API_KEY "your_api_key_here"
+## 本地通知接口
+
+本机的行情、监控或策略程序可调用：
+
+```text
+POST http://127.0.0.1:5000/api/notifications
+Authorization: Bearer <token>
+Content-Type: application/json
 ```
 
-Close and reopen the terminal after running `setx`. Do not commit real API
-keys to Git.
+请求示例：
 
-Optional Web UI password:
-
-```bat
-setx WECHATBOT_LOGIN_PASSWORD "your_password"
+```json
+{
+  "id": "btc-alert-20260728-001",
+  "target": "文件传输助手",
+  "message": "BTC 监控条件已触发",
+  "send_at": "2026-07-28T22:30:00+08:00",
+  "metadata": {"source": "btc-monitor"}
+}
 ```
 
-### 4. Configure users and prompts
+- `target` 和 `message` 必填。
+- `id` 可选；重复提交相同 `id` 不会重复发送。
+- `send_at` 可选；缺省时立即进入发送队列。
+- 队列存储在 SQLite 中，Bot 暂停或重启后仍会保留。
+- 写接口只接受本机回环地址并要求 Token。
 
-Edit `LISTEN_LIST` in `config.py`:
+仓库还提供命令行示例：
 
-```python
-LISTEN_LIST = [
-    ['Friend nickname', 'example'],
-    ['Group name', 'example'],
-]
+```powershell
+python examples/send_notification.py --target "文件传输助手" --message "策略信号已触发"
 ```
 
-Create your own prompt from `prompts/example.md`. Personal prompts, memories,
-chat contexts, downloads, and API keys are ignored by Git.
+## 网络访问边界
 
-### 5. Start the bot
+程序不会自动检查项目版本。运行期间只会在相应功能启用或被调用时访问：
 
-1. Open and sign in to PC WeChat.
-2. Keep WeChat running.
-3. Run `Run.bat` or `python config_editor.py`.
-4. Open the local Web UI, review the configuration, and start the bot.
+- 你在控制面板配置的模型 API；
+- 你配置的联网搜索 API；
+- JM 功能使用的数据源；
+- 新设备缺少依赖时由 `pip` 访问的 Python 包索引。
 
-## Configuration Checklist
+微信控制、知识库检索、记忆、提醒和通知队列均在本机完成。
 
-- API key is configured and valid.
-- Model name matches the selected provider.
-- Base URL matches the provider.
-- WeChat nicknames and group names are exact.
-- Every target is mapped to an existing prompt file.
-- PC WeChat is signed in and using a compatible version.
-- JM downloads comply with applicable laws and platform rules.
+## 目录结构
 
-## Use Cases
+```text
+bot.py                     主运行时
+config.py                  默认配置
+config_editor.py           本地控制面板与通知 REST API
+wechat_control/            仓库自带微信控制层
+knowledge_base.py          本地知识库索引与检索
+notification_gateway.py    SQLite 通知队列
+jm_download_service.py     隐藏 JM 功能封装
+templates/                 控制面板页面
+scripts/                   控制层诊断脚本
+tests/                     自动化测试
+```
 
-- Personal AI assistant experiments.
-- WeChat auto-reply testing.
-- OpenAI API integration practice.
-- Prompt engineering and persona design.
-- Local automation workflow research.
-- External Python service integration.
-- Resume and portfolio demonstration.
+## 验证
 
-## Future Improvements
+```powershell
+python -m unittest discover -s tests -v
+python -m py_compile bot.py config.py config_editor.py knowledge_base.py notification_gateway.py
+```
 
-- Cleaner modular plugin architecture.
-- RAG-based local knowledge retrieval.
-- Broader model-provider compatibility.
-- Persistent rotating log files.
-- Safer configuration management.
-- Unit and integration tests.
-- Better task queue, cooldown, and timeout controls.
+真实微信控制验收：
 
-## Disclaimer
+```powershell
+TestNativeWechat.bat
+```
 
-This project is provided for technical research, personal learning, and local
-experimentation. Users must comply with:
+## 法律说明
 
-- Applicable laws and regulations.
-- WeChat platform rules.
-- API provider terms of service.
-- Copyright and content-usage requirements.
-- Licenses and restrictions of all third-party projects.
-
-Do not use this project for spam, harassment, illegal automation, public
-platform abuse, unauthorized access, or copyright infringement. The developer
-is not responsible for misuse, account restrictions, third-party API output,
-or other consequences caused by users.
-
-## Credits
-
-- [iwyxdxl/WeChatBot_WXAUTO_SE](https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE)
-- [KouriChat/KouriChat](https://github.com/KouriChat/KouriChat)
-- [hect0x7/JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python)
-
-Thanks to the original developers and open-source contributors.
-
-## License
-
-This project follows the license requirements of the upstream project and its
-dependencies. See:
-
-- [LICENSE](LICENSE)
-- [LICENSE_COMPLIANCE.md](LICENSE_COMPLIANCE.md)
-- [DEPENDENCIES.txt](DEPENDENCIES.txt)
-
-Review the license requirements of WeChatBot_WXAUTO_SE, KouriChat, and
-JMComic-Crawler-Python before redistribution.
-
-## Resume Summary
-
-> Modified and extended an open-source Windows WeChat automation bot by
-> improving OpenAI GPT API compatibility, adding hot-reloadable prompt
-> management, and integrating a custom JM download/PDF service based on an
-> external Python crawler library.
+本项目仅用于个人学习、研究、测试和本地自用。原项目许可与署名以 KouriChat/KouriChat 为准，详情见 `LICENSE` 和 `LICENSE_COMPLIANCE.md`。

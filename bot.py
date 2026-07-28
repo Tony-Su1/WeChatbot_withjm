@@ -1,19 +1,18 @@
 # -*- coding: utf-8 -*-
 
 # ***********************************************************************
-# Modified based on the KouriChat project
-# Copyright of this modification: Copyright (C) 2025, iwyxdxl
-# Licensed under GNU GPL-3.0 or higher, see the LICENSE file for details.
-# 
-# This file is part of WeChatBot, which includes modifications to the KouriChat project.
-# The original KouriChat project's copyright and license information are preserved in the LICENSE file.
-# For any further details regarding the license, please refer to the LICENSE file.
+# Modified based on KouriChat/KouriChat
+# Copyright of this modification: Copyright (C) 2026, Tony-Su1
+# Original project license and restrictions follow KouriChat/KouriChat.
+# See LICENSE for the project notice and attribution.
 # ***********************************************************************
 
 import sys
 import base64
 import requests
 import logging
+import mimetypes
+import tempfile
 from datetime import datetime
 import datetime as dt
 import threading
@@ -21,13 +20,16 @@ import time
 from openai import OpenAI
 import random
 from typing import Optional
-from concurrent.futures import ThreadPoolExecutor
 from collections import deque
-import pyautogui
+from concurrent.futures import ThreadPoolExecutor
 import shutil
 import re
+import ast
+import knowledge_base as kb
+import notification_gateway as notification_db
+from jm_download_service import JmDownloadError, cleanup_task_dir, download_album_as_pdf, fetch_ranking_recommendations, fetch_tag_recommendations, fetch_title_search_results
+from filelock import FileLock
 from config import *
-from jm_download_service import JmDownloadError, cleanup_task_dir, download_album_as_pdf
 # ----------------------------------------------------------------------
 # Compatibility helpers for OpenAI model parameter changes
 # - GPT-5 series chat models do NOT accept `max_tokens`; use `max_completion_tokens` instead.
@@ -42,44 +44,93 @@ def _model_uses_max_completion_tokens(model_name: str) -> bool:
     # GPT-5 family (gpt-5, gpt-5.1, gpt-5.1-instant, gpt-5.2, etc.)
     return name.startswith("gpt-5")
 
-def _chat_completions_create(client_obj, *, model: str, messages, temperature: float, max_tokens: int = None,
+_temperature_capability_lock = threading.Lock()
+_temperature_unsupported_models = set()
+
+
+def _normalize_api_model_name(model_name: str) -> str:
+    return str(model_name or "").strip().lower()
+
+
+def _model_requires_default_temperature(model_name: str) -> bool:
+    name = _normalize_api_model_name(model_name)
+    if name.startswith("gpt-5"):
+        return True
+    with _temperature_capability_lock:
+        return name in _temperature_unsupported_models
+
+
+def _is_unsupported_temperature_error(error) -> bool:
+    error_text = str(error or "").lower()
+    if "temperature" not in error_text:
+        return False
+    return any(marker in error_text for marker in (
+        "unsupported value",
+        "unsupported parameter",
+        "does not support",
+        "not supported",
+        "only the default",
+    ))
+
+
+def _mark_temperature_unsupported(model_name: str) -> None:
+    name = _normalize_api_model_name(model_name)
+    if not name:
+        return
+    with _temperature_capability_lock:
+        _temperature_unsupported_models.add(name)
+
+
+def _chat_completions_create(client_obj, *, model: str, messages, temperature=None, max_tokens: int = None,
                             stream: bool = False, **kwargs):
     params = {
         "model": model,
         "messages": messages,
-        "temperature": temperature,
         "stream": stream,
         **kwargs
     }
+    if temperature is not None and not _model_requires_default_temperature(model):
+        params["temperature"] = temperature
     if max_tokens is not None:
         if _model_uses_max_completion_tokens(model):
             params["max_completion_tokens"] = max_tokens
         else:
             params["max_tokens"] = max_tokens
-    return client_obj.chat.completions.create(**params)
+    try:
+        return client_obj.chat.completions.create(**params)
+    except Exception as exc:
+        if "temperature" not in params or not _is_unsupported_temperature_error(exc):
+            raise
+        _mark_temperature_unsupported(model)
+        params.pop("temperature", None)
+        logger.warning("模型 %s 不支持自定义 temperature，已改用服务端默认值并重试。", model)
+        return client_obj.chat.completions.create(**params)
 
 import queue
 import json
+import sqlite3
 from threading import Timer
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse
 import os
 import ctypes
-os.environ["PROJECT_NAME"] = 'iwyxdxl/WeChatBot_WXAUTO_SE'
+os.environ["PROJECT_NAME"] = 'Tony-Su1/WeChatbot_withjm'
 try:
-    from wxautox4_wechatbot import WeChat
-    from wxautox4_wechatbot.param import WxParam
-    WxParam.ENABLE_FILE_LOGGER = False
-    WxParam.FORCE_MESSAGE_XBIAS = True
+    from wechat_control import NativeWeChat as WeChat
+except ImportError as exc:
+    print("[ERROR] The repository-owned WeChat control layer failed to import.")
+    print(f"[ERROR] {exc}")
+    raise SystemExit(1) from exc
 
-except ImportError:
-    try:
-        from wxautox4_wechatbot import WeChat
-    except ImportError:
-        from wxautox4_wechatbot import WeChat
+def _listen_user_enabled(nickname, enabled_map=None):
+    if enabled_map is None:
+        enabled_map = globals().get('LISTEN_ENABLED_USERS', {})
+    if not isinstance(enabled_map, dict):
+        return True
+    return bool(enabled_map.get(str(nickname), True))
 
 # 生成用户昵称列表和prompt映射字典
-user_names = [entry[0] for entry in LISTEN_LIST]
+user_names = [entry[0] for entry in LISTEN_LIST if _listen_user_enabled(entry[0])]
 prompt_mapping = {entry[0]: entry[1] for entry in LISTEN_LIST}
 
 # 编码检测和处理辅助函数
@@ -196,6 +247,205 @@ def get_dynamic_config(key, default_value=None):
         logger.warning(f"获取动态配置 {key} 失败: {e}")
         return default_value
 
+def _resolve_api_key(value, *env_names):
+    text = str(value or "").strip()
+    if text.startswith("os.getenv("):
+        text = ""
+    if text:
+        return text
+    for env_name in env_names:
+        env_value = os.getenv(str(env_name or "").strip(), "").strip()
+        if env_value:
+            return env_value
+    return ""
+
+def _is_openai_api_base_url(base_url: str) -> bool:
+    normalized = str(base_url or "").strip().rstrip("/").lower()
+    return normalized in ("https://api.openai.com/v1", "https://api.openai.com")
+
+def _get_int_config(key, default_value):
+    try:
+        value = get_dynamic_config(key, globals().get(key, default_value))
+        return int(value)
+    except Exception:
+        return int(default_value)
+
+def _reply_length_limit_enabled():
+    return bool(get_dynamic_config(
+        'ENABLE_REPLY_LENGTH_LIMIT',
+        globals().get('ENABLE_REPLY_LENGTH_LIMIT', False)
+    ))
+
+def _reply_style_guide_enabled():
+    return bool(get_dynamic_config(
+        'ENABLE_REPLY_STYLE_GUIDE',
+        globals().get('ENABLE_REPLY_STYLE_GUIDE', True)
+    ))
+
+def _get_reply_length_limits():
+    max_segments = max(1, _get_int_config('REPLY_MAX_SEGMENTS', 2))
+    max_chars = max(1, _get_int_config('REPLY_MAX_TOTAL_CHARS', 15))
+    return max_segments, max_chars
+
+def build_reply_length_instruction():
+    """生成阶段的回复风格约束，让模型自然少说，而不是事后粗暴截断。"""
+    if not _reply_style_guide_enabled():
+        return ""
+    max_segments, max_chars = _get_reply_length_limits()
+    return f"""
+
+## 回复长度规则
+
+- 像真人微信私聊一样回复，默认少说、自然、口语化。
+- 默认只回 1 句短句；能用一句话解决就不要拆多条。
+- 对方只发一句普通消息时，只回应最关键的一点，不要解释背景。
+- 每个对话轮最多回复 {max_segments} 条消息，所有消息合计尽量不超过 {max_chars} 个中文字符。
+- 不要主动列清单、分点、展开方案，除非对方明确要求。
+- 如果需要追问信息，优先只问 1 个最关键问题。
+- 只有用户明确要求“详细解释、展开讲、列方案、写文案”时，才可以略微展开。
+- 如果使用反斜线分隔多条消息，分隔后的消息数也不能超过 {max_segments} 条。
+""".strip()
+
+def _knowledge_base_enabled():
+    return bool(get_dynamic_config(
+        'ENABLE_KNOWLEDGE_BASE',
+        globals().get('ENABLE_KNOWLEDGE_BASE', True)
+    ))
+
+def _knowledge_auto_search_enabled():
+    return bool(get_dynamic_config(
+        'KNOWLEDGE_AUTO_SEARCH',
+        get_dynamic_config(
+            'ENABLE_KNOWLEDGE_AUTO_SEARCH',
+            globals().get('KNOWLEDGE_AUTO_SEARCH', True)
+        )
+    ))
+
+def _get_knowledge_db_path():
+    db_path = str(get_dynamic_config(
+        'KNOWLEDGE_DB_PATH',
+        globals().get('KNOWLEDGE_DB_PATH', 'data/knowledge_base.db')
+    ) or 'data/knowledge_base.db')
+    if not os.path.isabs(db_path):
+        db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), db_path)
+    return db_path
+
+def _get_knowledge_top_k():
+    return max(1, _get_int_config('KNOWLEDGE_TOP_K', 5))
+
+def _get_knowledge_max_context_chars():
+    return max(500, _get_int_config('KNOWLEDGE_MAX_CONTEXT_CHARS', 2500))
+
+def _get_knowledge_min_score():
+    return max(1, _get_int_config('KNOWLEDGE_MIN_SCORE', 8))
+
+def _knowledge_scope_wall_enabled():
+    return bool(get_dynamic_config(
+        'ENABLE_KNOWLEDGE_SCOPE_WALL',
+        globals().get('ENABLE_KNOWLEDGE_SCOPE_WALL', False)
+    ))
+
+def _normalize_knowledge_tags(value):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = re.split(r'[,，\n;；]+', value)
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = value
+    else:
+        raw_items = []
+    tags = []
+    seen = set()
+    for item in raw_items:
+        tag = str(item or '').strip()
+        normalized = kb.normalize_tag(tag) if hasattr(kb, 'normalize_tag') else tag.lower()
+        if tag and normalized not in seen:
+            tags.append(tag)
+            seen.add(normalized)
+    return tags
+
+def _get_user_knowledge_tags(user_id: str):
+    if not _knowledge_scope_wall_enabled():
+        return None
+    scopes = get_dynamic_config(
+        'KNOWLEDGE_USER_TAG_SCOPES',
+        globals().get('KNOWLEDGE_USER_TAG_SCOPES', globals().get('KNOWLEDGE_USER_SCOPES', {}))
+    )
+    user_key = str(user_id or '').strip()
+    if isinstance(scopes, dict) and user_key in scopes:
+        return _normalize_knowledge_tags(scopes.get(user_key))
+    return []
+
+def should_use_knowledge_base(message: str) -> bool:
+    """Force a grounded answer only when the user explicitly asks for local material."""
+    if not _knowledge_base_enabled():
+        return False
+    text = str(message or "").strip().lower()
+    force_terms = (
+        "知识库", "根据资料", "按资料", "文档里", "文件里", "上传的资料",
+        "本地资料", "查资料", "from the knowledge base", "according to the document",
+    )
+    return any(term in text for term in force_terms)
+
+def search_knowledge_base(query: str, top_k: Optional[int] = None, min_score: Optional[int] = None, user_id: Optional[str] = None):
+    if not _knowledge_base_enabled():
+        return []
+    db_path = _get_knowledge_db_path()
+    if not os.path.exists(db_path):
+        logger.info(f"知识库数据库不存在，跳过检索: {db_path}")
+        return []
+    try:
+        allowed_tags = _get_user_knowledge_tags(user_id or "")
+        if allowed_tags is not None and not allowed_tags:
+            logger.info(f"知识库范围墙已启用，用户 {user_id} 未配置可访问标签，跳过检索。")
+            return []
+        return kb.search_knowledge(
+            db_path,
+            query,
+            top_k=top_k or _get_knowledge_top_k(),
+            min_score=min_score if min_score is not None else _get_knowledge_min_score(),
+            allowed_tags=allowed_tags,
+        )
+    except Exception as e:
+        logger.warning(f"知识库检索失败: {e}", exc_info=True)
+        return []
+
+def format_knowledge_context(chunks):
+    max_chars = _get_knowledge_max_context_chars()
+    return kb.format_knowledge_context(chunks, max_chars=max_chars)
+
+def build_knowledge_augmented_prompt(user_message: str, chunks):
+    kb_context = format_knowledge_context(chunks)
+    if kb_context:
+        return f"""
+用户消息：
+{user_message}
+
+以下是知识库检索到的可信资料：
+---
+{kb_context}
+---
+
+引用资料时只使用方括号短码，例如 [KB2.12]，不要输出完整文件名或长标题。
+
+请根据角色设定自然回复用户，并严格遵守：
+1. 资料中的事实、数字、规则与结论只能依据上面的知识库内容。
+2. 知识库没有明确写到的内容，不要猜测或补写；直接说明资料暂未覆盖。
+3. 如果资料之间冲突或版本不明，明确指出需要核对原文件或最新版本。
+4. 回复保持自然简洁，只在关键结论后附短引用码。
+""".strip()
+    return f"""
+用户消息：
+{user_message}
+
+用户明确要求依据本地知识库回答，但当前没有检索到可用资料。
+
+请根据角色设定自然回复用户，并严格遵守：
+1. 不要用常识或模型记忆补写资料内容。
+2. 简短说明本地资料暂未命中，并追问文件名、主题、页码或更准确的关键词。
+3. 不要为了给出答案而虚构来源。
+""".strip()
+
 # ---------------- Admin command: /admin hot ----------------
 # 目标：无论是否在对话中，只要收到 /admin hot 指令，就优先执行（不走概率、不进入联网检测、不入队列）
 ADMIN_CMD_PREFIX = "/admin"
@@ -223,6 +473,136 @@ def _is_admin_sender(sender_name: str) -> bool:
         return str(sender_name) in admins
     except Exception:
         return False
+
+def _get_admin_listen_users():
+    return [name for name in _get_admin_nicknames() if name]
+
+def _get_runtime_listen_users():
+    enabled_map = get_dynamic_config('LISTEN_ENABLED_USERS', globals().get('LISTEN_ENABLED_USERS', {}))
+    active_users = {name for name in user_names if _listen_user_enabled(name, enabled_map)}
+    return active_users | set(_get_admin_listen_users())
+
+def _normalize_listen_list(value):
+    if not isinstance(value, (list, tuple)):
+        return []
+    normalized = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        nickname = str(item[0]).strip()
+        prompt_file = str(item[1]).strip()
+        if not nickname or not prompt_file or nickname in seen:
+            continue
+        normalized.append([nickname, prompt_file])
+        seen.add(nickname)
+    return normalized
+
+def _replace_config_value(key: str, value) -> bool:
+    """原子更新 config.py 中的单个配置项，供运行中管理员指令使用。"""
+    config_path = os.path.join(root_dir, 'config.py')
+    lock_path = config_path + '.lock'
+    try:
+        with FileLock(lock_path):
+            with open(config_path, 'r', encoding='utf-8') as f:
+                lines = f.readlines()
+            new_lines = []
+            updated = False
+            for line in lines:
+                if re.match(rf'^\s*{re.escape(key)}\s*=', line):
+                    new_lines.append(f"{key} = {repr(value)}\n")
+                    updated = True
+                else:
+                    new_lines.append(line)
+            if not updated:
+                if new_lines and new_lines[-1].strip():
+                    new_lines.append("\n")
+                new_lines.append("# 运行中管理员指令补充\n")
+                new_lines.append(f"{key} = {repr(value)}\n")
+            tmp_path = config_path + '.tmp'
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                f.writelines(new_lines)
+            shutil.move(tmp_path, config_path)
+        globals()[key] = value
+        return True
+    except Exception as e:
+        logger.error(f"[ADMIN] 更新配置 {key} 失败: {e}", exc_info=True)
+        return False
+
+def _prompt_file_exists(prompt_file: str) -> bool:
+    safe_prompt = str(prompt_file or '').strip()
+    if not safe_prompt:
+        return False
+    return os.path.exists(os.path.join(root_dir, 'prompts', f'{safe_prompt}.md'))
+
+def _parse_admin_add_user_args(arg_text: str):
+    text = str(arg_text or '').strip()
+    if not text:
+        return None, None
+    if '|' in text:
+        nickname, prompt_file = text.split('|', 1)
+        return nickname.strip(), prompt_file.strip()
+    parts = text.split()
+    if len(parts) < 2:
+        return None, None
+    return parts[0].strip(), parts[1].strip()
+
+def _admin_add_listen_user(nickname: str, prompt_file: str) -> str:
+    nickname = str(nickname or '').strip()
+    prompt_file = str(prompt_file or '').strip()
+    if not nickname or not prompt_file:
+        return "用法：/admin add_user 好友昵称 prompt名；昵称含空格时用：/admin add_user 好友昵称 | prompt名"
+    if not _prompt_file_exists(prompt_file):
+        return f"Prompt 不存在：prompts/{prompt_file}.md"
+
+    try:
+        current_list = _normalize_listen_list(get_dynamic_config('LISTEN_LIST', LISTEN_LIST))
+        found = False
+        for item in current_list:
+            if item[0] == nickname:
+                item[1] = prompt_file
+                found = True
+                break
+        if not found:
+            current_list.append([nickname, prompt_file])
+
+        with wx_operation_lock:
+            current_listening = set(getattr(wx, 'listen', {}).keys())
+        if nickname not in current_listening:
+            logger.info(f"[ADMIN] 正在热添加监听用户: {nickname}")
+            listen_result = _wx_add_listener(nickname)
+            if not listen_result:
+                return f"添加监听失败：{nickname}。请确认已通过好友，且昵称/备注完全一致。"
+
+        if nickname not in user_names:
+            user_names.append(nickname)
+        prompt_mapping[nickname] = prompt_file
+        enabled_map = get_dynamic_config('LISTEN_ENABLED_USERS', globals().get('LISTEN_ENABLED_USERS', {}))
+        if not isinstance(enabled_map, dict):
+            enabled_map = {}
+        enabled_map[nickname] = True
+        _replace_config_value('LISTEN_ENABLED_USERS', enabled_map)
+        reset_user_timer(nickname)
+        if not _replace_config_value('LISTEN_LIST', current_list):
+            return f"已临时监听 {nickname}，但写入 config.py 失败，重启后会丢失。"
+        logger.info(f"[ADMIN] 已热添加用户 {nickname}，Prompt={prompt_file}")
+        return f"已添加并开始监听：{nickname}（Prompt：{prompt_file}）"
+    except Exception as e:
+        logger.error(f"[ADMIN] 热添加监听用户失败: {e}", exc_info=True)
+        return f"添加失败：{e}"
+
+def _admin_list_users() -> str:
+    current_list = _normalize_listen_list(get_dynamic_config('LISTEN_LIST', LISTEN_LIST))
+    if not current_list:
+        return "当前服务对象列表为空。"
+    lines = ["当前服务对象："]
+    enabled_map = get_dynamic_config('LISTEN_ENABLED_USERS', globals().get('LISTEN_ENABLED_USERS', {}))
+    for nickname, prompt_file in current_list:
+        listening = nickname in set(getattr(wx, 'listen', {}).keys())
+        enabled = _listen_user_enabled(nickname, enabled_map)
+        status = '已停用' if not enabled else ('监听中' if listening else '未监听')
+        lines.append(f"- {nickname} / {prompt_file} / {status}")
+    return "\n".join(lines[:30])
 
 
 def _admin_send_message(who: str, text: str):
@@ -355,30 +735,1033 @@ def _clear_hot_rules(user_id: str) -> str:
     safe_write_file_with_encoding(prompt_path, "".join(out), mode='w')
     return "✅ 已清空热更新叠加区域。"
 
+def _admin_help_text() -> str:
+    text = (
+        "管理员命令\n"
+        "---\n"
+        "/help 或 /帮助\n查看本帮助\n"
+        "---\n"
+        "/添加用户 好友昵称 prompt名\n热添加聊天对象并开始监听\n示例：/添加用户 张三 example\n"
+        "---\n"
+        "/admin add_user 好友昵称 | prompt名\n昵称含空格时使用\n示例：/admin add_user 张 三 | example\n"
+        "---\n"
+        "/用户列表 或 /admin list_users\n查看服务对象列表\n"
+        "---\n"
+        "/admin hot 规则文本\n给当前聊天对应 Prompt 追加临时规则\n"
+        "---\n"
+        "/admin hot_show\n查看当前聊天的临时规则\n"
+        "---\n"
+        "/admin hot_clear\n清空当前聊天的临时规则\n"
+        "---\n"
+        "/重启 或 /re\n重启 Bot\n"
+        "---\n"
+        "/关闭主动消息 或 /da\n关闭主动消息\n"
+        "---\n"
+        "/开启主动消息 或 /ea\n开启主动消息\n"
+        "---\n"
+        "/清除临时记忆 或 /cl\n清除当前聊天临时记忆\n"
+        "---\n"
+        "/总结 或 /ms\n立即做一次记忆总结"
+    )
+    return text
+
+
+jm_download_max_workers = max(1, int(globals().get("JM_DOWNLOAD_MAX_CONCURRENT", 1)))
+if get_dynamic_config('LOW_RESOURCE_MODE', globals().get('LOW_RESOURCE_MODE', False)):
+    jm_download_max_workers = 1
+jm_download_executor = ThreadPoolExecutor(
+    max_workers=jm_download_max_workers,
+    thread_name_prefix="JmDownload",
+)
+jm_download_active_ids = set()
+jm_download_active_lock = threading.RLock()
+jm_file_send_lock = threading.Lock()
+jm_download_tasks = {}
+JM_TASK_KEEP_SECONDS = 3600
+
+
+def _jm_task_now() -> float:
+    return time.time()
+
+
+def _jm_format_elapsed(seconds: float) -> str:
+    seconds = max(0, int(seconds or 0))
+    minutes, sec = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}小时{minutes}分"
+    if minutes:
+        return f"{minutes}分{sec}秒"
+    return f"{sec}秒"
+
+
+def _jm_cleanup_old_tasks_locked() -> None:
+    now = _jm_task_now()
+    for album_id in list(jm_download_tasks.keys()):
+        task = jm_download_tasks[album_id]
+        if task.get("status") in ("completed", "failed") and now - float(task.get("finished_at") or now) > JM_TASK_KEEP_SECONDS:
+            jm_download_tasks.pop(album_id, None)
+
+
+def _jm_update_task(album_id: str, **updates) -> None:
+    with jm_download_active_lock:
+        task = jm_download_tasks.setdefault(str(album_id), {"album_id": str(album_id)})
+        task.update(updates)
+        task["updated_at"] = _jm_task_now()
+
+
+def _jm_progress_callback(album_id: str):
+    def callback(stage: str = "", message: str = "", **extra):
+        updates = {"stage": stage or "", "message": message or ""}
+        updates.update(extra)
+        if stage in ("preparing", "downloading"):
+            updates["status"] = "downloading"
+        elif stage in ("images_ready", "pdf", "pdf_ready"):
+            updates["status"] = "packaging"
+        _jm_update_task(album_id, **updates)
+    return callback
+
+
+def _jm_task_status_label(task) -> str:
+    status = task.get("status", "")
+    return {
+        "queued": "排队中",
+        "downloading": "下载中",
+        "packaging": "生成PDF",
+        "sending": "发送中",
+        "completed": "已完成",
+        "failed": "失败",
+    }.get(status, status or "未知")
+
+
+def _jm_task_queue_position_locked(album_id: str):
+    queued = [
+        task for task in sorted(jm_download_tasks.values(), key=lambda item: item.get("requested_at") or 0)
+        if task.get("status") == "queued"
+    ]
+    for index, task in enumerate(queued, start=1):
+        if task.get("album_id") == str(album_id):
+            return index, len(queued)
+    return None, len(queued)
+
+
+def _jm_format_task_line(task, include_detail: bool = True) -> str:
+    album_id = task.get("album_id", "")
+    status = _jm_task_status_label(task)
+    message = task.get("message") or task.get("stage") or ""
+    requested_at = float(task.get("requested_at") or _jm_task_now())
+    elapsed_from = float(task.get("started_at") or requested_at)
+    elapsed = _jm_format_elapsed(_jm_task_now() - elapsed_from)
+    details = []
+    if task.get("image_count"):
+        details.append(f"{task.get('image_count')}图")
+    if task.get("pdf_size_mb"):
+        details.append(f"{task.get('pdf_size_mb')}MB")
+    if task.get("status") == "queued":
+        with jm_download_active_lock:
+            pos, total = _jm_task_queue_position_locked(album_id)
+        if pos:
+            details.append(f"排队 {pos}/{total}")
+    if include_detail and message:
+        details.append(str(message))
+    detail_text = f"（{'，'.join(details)}）" if details else ""
+    return f"JM{album_id}：{status}{detail_text}，已用 {elapsed}"
+
+
+def _jm_format_status_message(album_id: str = None) -> str:
+    with jm_download_active_lock:
+        _jm_cleanup_old_tasks_locked()
+        tasks = [dict(task) for task in sorted(jm_download_tasks.values(), key=lambda item: item.get("requested_at") or 0)]
+
+    active = [task for task in tasks if task.get("status") in ("queued", "downloading", "packaging", "sending")]
+    if album_id:
+        exact = next((task for task in tasks if task.get("album_id") == str(album_id)), None)
+        if exact:
+            lines = [_jm_format_task_line(exact)]
+            if active:
+                lines.append("---")
+                lines.append("当前JM队列")
+                lines.extend(_jm_format_task_line(task, include_detail=False) for task in active[:8])
+            return "\n".join(lines)
+        return f"没有找到 JM{album_id} 的下载任务。"
+
+    if not active:
+        recent = [task for task in tasks if task.get("status") in ("completed", "failed")][-5:]
+        if not recent:
+            return "当前没有 JM 下载任务。"
+        lines = ["当前没有进行中的 JM 下载任务。", "---", "最近任务"]
+        lines.extend(_jm_format_task_line(task, include_detail=False) for task in recent)
+        return "\n".join(lines)
+
+    lines = ["当前JM下载队列"]
+    lines.extend(_jm_format_task_line(task) for task in active[:10])
+    if len(active) > 10:
+        lines.append(f"还有 {len(active) - 10} 个任务未显示。")
+    return "\n".join(lines)
+
+
+def _extract_jm_album_id_from_at_message(raw_content: str) -> Optional[str]:
+    """群聊中仅响应 @机器人 jm123456。"""
+    text = _strip_jm_group_at_prefix(raw_content)
+    if not text:
+        return None
+    match = re.match(r"^\s*/?jm\s*(\d{1,10})\s*$", text, flags=re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _send_jm_text(who: str, text: str) -> None:
+    try:
+        _wx_send_msg(who, text)
+    except Exception as exc:
+        logger.error(f"发送 JM 状态消息失败: {who}, 错误: {exc}", exc_info=True)
+
+
+def _send_jm_pdf(who: str, pdf_path: str) -> bool:
+    with jm_file_send_lock:
+        for attempt in range(3):
+            try:
+                if _wx_send_file(who, pdf_path):
+                    return True
+            except Exception as exc:
+                logger.warning(f"发送 JM PDF 第 {attempt + 1} 次失败: {exc}")
+            if attempt < 2:
+                time.sleep(1)
+    return False
+
+
+def _strip_jm_group_at_prefix(raw_content: str) -> Optional[str]:
+    if not raw_content:
+        return None
+    text = str(raw_content or "").strip()
+    aliases = []
+    if ROBOT_WX_NAME:
+        aliases.append(str(ROBOT_WX_NAME).strip())
+    aliases.extend(["bot", "机器人", "機器人"])
+    aliases = [alias for alias in dict.fromkeys(aliases) if alias]
+
+    no_separator_prefixes = ("jm", "/jm", "我要", "我想看", "想看", "看", "来点", "推荐", "找", "搜")
+    for alias in aliases:
+        escaped_alias = re.escape(alias)
+        with_separator = re.match(
+            rf"^\s*@?{escaped_alias}[\s\u2005:：,，]+(.+?)\s*$",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if with_separator:
+            return with_separator.group(1).strip()
+
+        without_separator = re.match(
+            rf"^\s*@?{escaped_alias}(.+?)\s*$",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if without_separator:
+            rest = without_separator.group(1).strip()
+            if rest and rest.lower().startswith(no_separator_prefixes):
+                return rest
+
+    return None
+
+def _strip_group_at_mention(content, robot_name=None, mention_aliases=None):
+    text = str(content or "")
+    names = []
+
+    configured_name = robot_name
+    if configured_name is None:
+        configured_name = globals().get("ROBOT_WX_NAME", "")
+    if str(configured_name or "").strip():
+        names.append(str(configured_name).strip().lstrip("@"))
+
+    aliases = mention_aliases
+    if aliases is None:
+        aliases = [
+            str(keyword).strip()[1:]
+            for keyword in globals().get("GROUP_KEYWORD_LIST", [])
+            if str(keyword).strip().startswith("@")
+        ]
+    names.extend(str(alias or "").strip().lstrip("@") for alias in aliases)
+
+    unique_names = sorted({name for name in names if name}, key=len, reverse=True)
+    for name in unique_names:
+        pattern = re.compile(
+            rf"@{re.escape(name)}(?=$|[\s\u2005\u00a0])"
+            rf"[\s\u2005\u00a0]*",
+            re.IGNORECASE,
+        )
+        match = pattern.search(text)
+        if not match:
+            continue
+        stripped = f"{text[:match.start()]}{text[match.end():]}"
+        stripped = re.sub(r"[\s\u2005\u00a0]+", " ", stripped).strip()
+        return True, stripped
+    return False, text
+
+def _strip_group_start_keyword(content: str, keywords) -> tuple:
+    text = str(content or "")
+    stripped_left = text.lstrip()
+    for keyword in keywords or []:
+        keyword_text = str(keyword or "").strip()
+        if not keyword_text or keyword_text.startswith("@"):
+            continue
+        if not stripped_left.lower().startswith(keyword_text.lower()):
+            continue
+        next_char = stripped_left[len(keyword_text):len(keyword_text) + 1]
+        if (
+            keyword_text.isascii()
+            and keyword_text[-1:].isalnum()
+            and next_char
+            and next_char.isascii()
+            and next_char.isalnum()
+        ):
+            continue
+        remaining = stripped_left[len(keyword_text):].lstrip(" \t:：,，。.!！?？-—")
+        return True, remaining.strip()
+    return False, text
+
+
+def _parse_jm_recommend_command(raw_content: str, is_group_chat: bool):
+    text = str(raw_content or "").strip()
+    if is_group_chat:
+        text = _strip_jm_group_at_prefix(text)
+        if not text:
+            return None
+
+    normalized = re.sub(r"\s+", " ", text).strip()
+    compact = re.sub(r"\s+", "", normalized).lower()
+    if not compact.startswith(("jm推荐", "/jm推荐", "jm榜单", "/jm榜单", "jm排行", "/jm排行", "jmrank", "/jmrank", "jmrecommend", "/jmrecommend")):
+        if not compact.startswith(("jm日榜", "/jm日榜", "jm周榜", "/jm周榜", "jm月榜", "/jm月榜")):
+            return None
+
+    ranking = get_dynamic_config('JM_RECOMMEND_RANKING', globals().get('JM_RECOMMEND_RANKING', 'day'))
+    category = get_dynamic_config('JM_RECOMMEND_CATEGORY', globals().get('JM_RECOMMEND_CATEGORY', 'all'))
+    count = get_dynamic_config('JM_RECOMMEND_COUNT', globals().get('JM_RECOMMEND_COUNT', 5))
+
+    command_body = re.sub(r"^/?jm\s*", "", normalized, flags=re.IGNORECASE).strip()
+    command_body = re.sub(r"^(推荐|榜单|排行|rank|recommend)\s*", "", command_body, flags=re.IGNORECASE).strip()
+
+    if "月榜" in compact or re.search(r"\b(month|monthly|month榜)\b", normalized, flags=re.IGNORECASE):
+        ranking = "month"
+    elif "周榜" in compact or re.search(r"\b(week|weekly|week榜)\b", normalized, flags=re.IGNORECASE):
+        ranking = "week"
+    elif "日榜" in compact or re.search(r"\b(day|daily|day榜)\b", normalized, flags=re.IGNORECASE):
+        ranking = "day"
+
+    tokens = command_body.split()
+    for token in tokens:
+        token_lower = token.lower()
+        if token in ("日榜", "日") or token_lower in ("day", "daily"):
+            ranking = "day"
+        elif token in ("周榜", "周") or token_lower in ("week", "weekly"):
+            ranking = "week"
+        elif token in ("月榜", "月") or token_lower in ("month", "monthly"):
+            ranking = "month"
+        elif token.isdigit():
+            count = int(token)
+        elif token not in ("推荐", "榜单", "排行", "rank", "recommend"):
+            category = token
+
+    return {
+        "ranking": ranking,
+        "category": category,
+        "count": max(1, min(10, int(count or 5))),
+    }
+
+
+def _parse_jm_status_command(raw_content: str, is_group_chat: bool):
+    text = str(raw_content or "").strip()
+    if is_group_chat:
+        text = _strip_jm_group_at_prefix(text)
+        if not text:
+            return None
+    compact = re.sub(r"\s+", "", text).lower()
+    if compact in ("jm进度", "/jm进度", "jm队列", "/jm队列", "jm列表", "/jm列表", "jm状态", "/jm状态", "jmstatus", "/jmstatus", "jmqueue", "/jmqueue"):
+        return {"album_id": None}
+    match = re.match(r"^/?jm\s*(?:进度|队列|列表|状态|status|queue)\s*(\d{1,10})?\s*$", text, flags=re.IGNORECASE)
+    if match:
+        return {"album_id": match.group(1)}
+    return None
+
+
+def _clean_jm_natural_query_text(text: str, max_chars: int = 80) -> str:
+    text = str(text or "").strip()
+    text = re.sub(r"\s+", " ", text).strip(" ：:，,。.!！?？")
+    leading_patterns = (
+        r"^@?(?:bot|机器人|機器人)\s*",
+        r"^/?jm\s*",
+        r"^(?:search|find|title|name|id|no|番号|搜|搜索|查|找|标题|名字|名稱)\s*",
+        r"^(?:一下|一下子|看看|帮我|幫我|给我|給我|麻烦|麻煩|来点|來點)\s*",
+        r"^(?:一点|一點|一些|几个|幾個|几本|幾本|几篇|幾篇|点|點)\s*",
+        r"^(?:我想看一下|我想看看|我想看|我想找一下|我想找|我想搜一下|我想搜|我想要|我要看|我要|想看一下|想看看|想看|想找|想搜|要看|帮我找|幫我找|帮我搜|幫我搜|给我找|給我找)\s*",
+        r"^(?:top|前)\s*\d{1,2}\s*",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for pattern in leading_patterns:
+            new_text = re.sub(pattern, "", text, flags=re.IGNORECASE).strip()
+            if new_text != text:
+                text = new_text
+                changed = True
+
+    trailing_patterns = (
+        r"(?:有(?:什么|什麼)?)?(?:的|の)?(?:本子|漫画|漫畫|作品|同人|资源|資源|推荐|推薦|列表)\s*$",
+        r"(?:的|の)?(?:本|漫)\s*$",
+        r"(?:有(?:什么|什麼)(?:作品|本子|漫画|漫畫)?)\s*$",
+        r"(?:相关|相關|类似|類似)\s*$",
+        r"(?:的|の)\s*$",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for pattern in trailing_patterns:
+            new_text = re.sub(pattern, "", text, flags=re.IGNORECASE).strip(" ：:，,。.!！?？")
+            if new_text != text:
+                text = new_text
+                changed = True
+    return text[:max_chars]
+
+
+def _clean_jm_title_query(text: str) -> str:
+    return _clean_jm_natural_query_text(text, max_chars=80)
+
+
+def _parse_jm_title_search_count(text: str, default_value: int = 5) -> int:
+    text = str(text or "")
+    match = re.search(r"(?:top|前)\s*(\d{1,2})", text, flags=re.IGNORECASE)
+    if match:
+        return max(1, min(10, int(match.group(1))))
+    return default_value
+
+
+def _parse_jm_title_search_command(raw_content: str, is_group_chat: bool):
+    text = str(raw_content or "").strip()
+    if is_group_chat:
+        text = _strip_jm_group_at_prefix(text)
+        if not text:
+            return None
+
+    normalized = re.sub(r"\s+", " ", text).strip()
+    compact = re.sub(r"\s+", "", normalized).lower()
+    search_prefixes = (
+        "jmsearch", "/jmsearch", "jmfind", "/jmfind", "jmtitle", "/jmtitle",
+        "jmname", "/jmname", "jm搜", "/jm搜", "jm搜索", "/jm搜索",
+        "jm查", "/jm查", "jm找", "/jm找", "jm标题", "/jm标题",
+        "jm名字", "/jm名字", "jm名稱", "/jm名稱", "jm番号", "/jm番号",
+    )
+    if not compact.startswith(search_prefixes):
+        match = re.match(
+            r"^/?jm\s+(?:search|find|title|name|id|no|番号|搜|搜索|查|找|标题|名字|名稱)\s+(.+)$",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        query = _clean_jm_title_query(match.group(1))
+    else:
+        query = _clean_jm_title_query(normalized)
+
+    if not query or query.isdigit():
+        return None
+
+    return {
+        "query": query,
+        "count": _parse_jm_title_search_count(normalized, 5),
+    }
+
+def _split_jm_config_list(value):
+    if isinstance(value, str):
+        raw_items = re.split(r'[,，\n;；]+', value)
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = value
+    else:
+        raw_items = []
+    result = []
+    seen = set()
+    for item in raw_items:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            result.append(text)
+            seen.add(text)
+    return result
+
+
+def _jm_nl_in_scope(raw_content: str, who: str, sender: str, is_group_chat: bool):
+    if not get_dynamic_config('ENABLE_JM_NATURAL_LANGUAGE', globals().get('ENABLE_JM_NATURAL_LANGUAGE', False)):
+        return False, None
+    allowed_chats = _split_jm_config_list(get_dynamic_config('JM_NL_ALLOWED_CHATS', globals().get('JM_NL_ALLOWED_CHATS', [])))
+    if not allowed_chats or str(who or "").strip() not in allowed_chats:
+        return False, None
+    if not is_group_chat and get_dynamic_config('JM_NL_LIMIT_SENDERS', globals().get('JM_NL_LIMIT_SENDERS', False)):
+        allowed_senders = _split_jm_config_list(get_dynamic_config('JM_NL_ALLOWED_SENDERS', globals().get('JM_NL_ALLOWED_SENDERS', [])))
+        if not allowed_senders or str(sender or "").strip() not in allowed_senders:
+            return False, None
+
+    content = str(raw_content or "").strip()
+    if is_group_chat and get_dynamic_config('JM_NL_REQUIRE_GROUP_AT', globals().get('JM_NL_REQUIRE_GROUP_AT', True)):
+        stripped = _strip_jm_group_at_prefix(content)
+        if not stripped:
+            return False, None
+        content = stripped
+    return True, content
+
+
+def _jm_should_check_sender_permission(is_group_chat: bool) -> bool:
+    if is_group_chat:
+        return False
+    return bool(get_dynamic_config('JM_DOWNLOAD_ADMIN_ONLY', globals().get('JM_DOWNLOAD_ADMIN_ONLY', True)))
+
+
+def _looks_like_jm_natural_language(text: str) -> bool:
+    compact = re.sub(r"\s+", "", str(text or "").lower())
+    if not compact:
+        return False
+    signals = (
+        "jm", "漫画", "本子", "作品", "作者", "画师", "有什么",
+        "想看", "看一下", "找一下", "搜一下", "搜索", "推荐", "排行",
+        "tag", "标签", "日榜", "周榜", "月榜",
+    )
+    if any(signal.lower() in compact for signal in signals):
+        return True
+    if re.search(r"[\u3040-\u30ff]{2,}", compact):
+        return any(word in compact for word in ("作品", "作者", "漫画", "本", "看", "找", "搜"))
+    return False
+
+
+def _classify_jm_natural_language_intent(text: str):
+    prompt = f"""
+你是一个隐藏 JM 漫画工具的语义意图路由器。
+你的任务不是复述用户原文，而是理解用户真正想搜索/推荐的主题词。
+只返回一个 JSON 对象，不要 Markdown，不要解释。
+
+可选 action：
+- "title_search"：用户想按作品名、作者、画师、社团、IP、角色或关键词搜索。
+- "tag_recommend"：用户想按题材/tag/属性推荐。
+- "ranking"：用户想看日榜、周榜、月榜或笼统推荐榜。
+- "status"：用户想看 JM 下载队列、进度或状态。
+- "none"：不是 JM 相关请求。
+
+语义抽取规则：
+- 绝对不要选择下载动作。自然语言只能搜索/推荐/查状态；下载必须由用户手动发送 jm<ID>。
+- query/tag 只放“真正主题词”，不要带请求语气、数量词、动词、连接词、泛称。
+- “一点、一些、几个、帮我、我想看、找、搜、的、の、本子、漫画、作品、资源、推荐”等通常不是主题词。
+- 如果用户说“帮我找一点原神的本子”，query/tag 应为“原神”，不要是“一点原神”或“原神的”。
+- 如果用户说“我想看一下ももこ有什么作品”，query 应为“ももこ”。
+- 如果用户说“来点女仆点击前三”，这是 tag_recommend，tag 为“女仆”，sort_by 为 "view"，count 为 3。
+- 如果用户说“想看喜爱前三的原神”，tag/query 为“原神”，sort_by 为 "like"，count 为 3。
+- tag_recommend 中，用户提到喜爱/喜欢/点赞/收藏/favorite/like 时 sort_by="like"，否则 sort_by="view"。
+- ranking 中，ranking 只能是 "day"、"week"、"month"，默认 "day"。
+- confidence 必须是 0 到 1。
+
+JSON schema:
+{{
+  "is_jm_intent": true,
+  "action": "title_search",
+  "query": "",
+  "tag": "",
+  "ranking": "day",
+  "sort_by": "view",
+  "count": 5,
+  "confidence": 0.0
+}}
+
+用户消息：
+{text[:500]}
+""".strip()
+    raw = get_deepseek_response(prompt, user_id="jm_natural_language_router", store_context=False)
+    data = _extract_json_object_from_text(raw)
+    if not isinstance(data, dict):
+        logger.info(f"JM natural-language router returned no JSON: {str(raw)[:180]}")
+        return None
+    return data
+
+
+def _handle_jm_natural_language_if_any(raw_content: str, who: str, sender: str, is_group_chat: bool) -> bool:
+    in_scope, content = _jm_nl_in_scope(raw_content, who, sender, is_group_chat)
+    if not in_scope:
+        return False
+    if not _looks_like_jm_natural_language(content):
+        return False
+    try:
+        intent = _classify_jm_natural_language_intent(content)
+        if not intent or not intent.get("is_jm_intent"):
+            return False
+        confidence = float(intent.get("confidence") or 0)
+        min_confidence = float(get_dynamic_config('JM_NL_MIN_CONFIDENCE', globals().get('JM_NL_MIN_CONFIDENCE', 0.75)) or 0.75)
+        if confidence < min_confidence:
+            logger.info(f"JM natural-language intent below threshold: {confidence} < {min_confidence}")
+            return False
+
+        action = str(intent.get("action") or "none").strip().lower()
+        count = max(1, min(10, int(intent.get("count") or 5)))
+        if action == "title_search":
+            query = _clean_jm_title_query(intent.get("query") or content)
+            if not query or query.isdigit():
+                return False
+            _send_jm_text(who, f"Searching JM title: {query}")
+            _send_jm_title_search_now(who, query=query, count=count)
+            return True
+        if action == "tag_recommend":
+            tag = _clean_jm_tag_text(intent.get("tag") or intent.get("query") or content)
+            if not tag:
+                return False
+            sort_by = str(intent.get("sort_by") or "view").strip().lower()
+            if sort_by not in ("view", "like"):
+                sort_by = "view"
+            _send_jm_text(who, f"正在按标签搜索：{tag}")
+            _send_jm_tag_recommendation_now(who, tag=tag, sort_by=sort_by, count=min(count, 5))
+            return True
+        if action == "ranking":
+            ranking = str(intent.get("ranking") or "day").strip().lower()
+            if ranking not in ("day", "week", "month"):
+                ranking = "day"
+            _send_jm_text(who, "正在获取 JM 推荐列表...")
+            _send_jm_recommendation_now(who, ranking=ranking, count=count)
+            return True
+        if action == "status":
+            _send_jm_text(who, _jm_format_status_message())
+            return True
+        return False
+    except Exception as exc:
+        logger.error(f"JM natural-language intent handling failed: {exc}", exc_info=True)
+        _send_jm_text(who, f"JM 搜索识别失败：{str(exc)[:120]}")
+        return True
+
+
+def _parse_small_count_token(text: str, default_value: int = 3) -> int:
+    text = str(text or "")
+    if re.search(r"前三|前3|top\s*3", text, flags=re.IGNORECASE):
+        return 3
+    if re.search(r"前五|前5|top\s*5", text, flags=re.IGNORECASE):
+        return 5
+    match = re.search(r"(\d{1,2})", text)
+    if match:
+        return max(1, min(10, int(match.group(1))))
+    return default_value
+
+
+def _clean_jm_tag_text(text: str) -> str:
+    text = str(text or "").strip()
+    text = re.sub(r"^/?jm\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"^(tag|标签|搜标签|按标签|找标签)\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"(点击|观看|喜爱|喜欢|点赞|收藏|favorite|favorites|fav|like|likes|view|views|click|clicks|top|前\d+|前三|前五|\d+)", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"(推荐|想看|看看|来点|找|搜|搜索|给我|我要|我想看|漫画|本子|本|tag|标签)", " ", text)
+    text = _clean_jm_natural_query_text(text, max_chars=24)
+    text = re.sub(r"\s+", " ", text).strip(" ，,。.")
+    return text[:24]
+
+
+def _parse_jm_tag_recommend_command(raw_content: str, is_group_chat: bool):
+    text = str(raw_content or "").strip()
+    if is_group_chat:
+        text = _strip_jm_group_at_prefix(text)
+        if not text:
+            return None
+
+    normalized = re.sub(r"\s+", " ", text).strip()
+    compact = re.sub(r"\s+", "", normalized).lower()
+    sort_by = "view"
+    if any(word in compact for word in ("喜爱", "喜欢", "点赞", "收藏", "favorite", "fav", "likes", "like")):
+        sort_by = "like"
+    elif any(word in compact for word in ("点击", "观看", "view", "views", "click", "clicks")):
+        sort_by = "view"
+
+    count = _parse_small_count_token(normalized, 3)
+    tag = None
+
+    explicit_patterns = [
+        r"^/?jm\s+(?:tag|标签|搜标签|按标签)\s+(.+)$",
+        r"^/?jm(?:tag|标签)\s*(.+)$",
+    ]
+    for pattern in explicit_patterns:
+        match = re.match(pattern, normalized, flags=re.IGNORECASE)
+        if match:
+            tag = _clean_jm_tag_text(match.group(1))
+            break
+
+    if tag is None:
+        natural_patterns = [
+            r"(?:我想看|我要看|我要|要看|想看|看看|来点|推荐|找|搜|搜索)(.+?)(?:本子|本|漫画|tag|标签|$)",
+            r"^/?jm\s+(.+?)(?:本子|本|漫画|tag|标签|$)",
+        ]
+        for pattern in natural_patterns:
+            match = re.search(pattern, normalized, flags=re.IGNORECASE)
+            if match:
+                tag = _clean_jm_tag_text(match.group(1))
+                break
+
+    if not tag:
+        return None
+
+    trigger_words = ("jm", "本", "本子", "漫画", "tag", "标签", "想看", "来点", "推荐", "搜索", "搜")
+    if not any(word.lower() in compact for word in trigger_words):
+        return None
+
+    return {
+        "tag": tag,
+        "sort_by": sort_by,
+        "count": count,
+    }
+
+
+def _send_jm_recommendation_now(who: str, ranking=None, category=None, count=None) -> None:
+    ranking = ranking or get_dynamic_config('JM_RECOMMEND_RANKING', globals().get('JM_RECOMMEND_RANKING', 'day'))
+    category = category or get_dynamic_config('JM_RECOMMEND_CATEGORY', globals().get('JM_RECOMMEND_CATEGORY', 'all'))
+    count = max(1, min(10, int(count or get_dynamic_config('JM_RECOMMEND_COUNT', globals().get('JM_RECOMMEND_COUNT', 5)) or 5)))
+    items = fetch_ranking_recommendations(ranking=ranking, page=1, count=count, category=category)
+    if not items:
+        _send_jm_text(who, "暂时没有获取到 JM 推荐列表。")
+        return
+    message = _build_jm_recommend_message(items, items[0].get("ranking", "日榜"))
+    _send_jm_text(who, message)
+
+
+def _send_jm_tag_recommendation_now(who: str, tag: str, sort_by: str = "view", count: int = 3) -> None:
+    category = get_dynamic_config('JM_RECOMMEND_CATEGORY', globals().get('JM_RECOMMEND_CATEGORY', 'all'))
+    items = fetch_tag_recommendations(tag=tag, sort_by=sort_by, count=count, category=category)
+    if not items:
+        _send_jm_text(who, f"暂时没有找到 {tag} 相关的 JM 推荐。")
+        return
+    title = items[0].get("ranking", f"{tag}推荐")
+    message = _build_jm_recommend_message(items, title)
+    _send_jm_text(who, message)
+
+
+def _format_compact_count(value) -> str:
+    try:
+        number = int(value or 0)
+    except Exception:
+        return ""
+    if number >= 10000:
+        return f"{number / 10000:.1f}w"
+    return str(number) if number > 0 else ""
+
+
+def _build_jm_title_search_message(query: str, items) -> str:
+    lines = [f"JM title search: {query}"]
+    for index, item in enumerate(items, start=1):
+        extras = []
+        tags = item.get("tags") or []
+        if tags:
+            extras.append("/".join(tags[:2]))
+        if item.get("author"):
+            extras.append(str(item.get("author"))[:18])
+        views = _format_compact_count(item.get("views"))
+        likes = _format_compact_count(item.get("likes"))
+        if views:
+            extras.append(f"v{views}")
+        if likes:
+            extras.append(f"like{likes}")
+        if item.get("page_count"):
+            extras.append(f"{item.get('page_count')}p")
+        suffix = f" [{' | '.join(extras)}]" if extras else ""
+        lines.append(f"{index}. JM{item.get('id')} {item.get('title')}{suffix}")
+    lines.append("Send jm<ID> to download.")
+    return "\n".join(lines)
+
+
+def _send_jm_title_search_now(who: str, query: str, count: int = 5) -> None:
+    category = get_dynamic_config('JM_RECOMMEND_CATEGORY', globals().get('JM_RECOMMEND_CATEGORY', 'all'))
+    items = fetch_title_search_results(query=query, count=count, category=category)
+    if not items:
+        _send_jm_text(who, f"No JM title match: {query}")
+        return
+    _send_jm_text(who, _build_jm_title_search_message(query, items))
+
+
+def _run_jm_download_task(album_id: str, who: str, sender: str) -> None:
+    task_dir = None
+    try:
+        _jm_update_task(album_id, status="downloading", stage="start", message="任务已开始", started_at=_jm_task_now())
+        work_root = os.path.join(root_dir, get_dynamic_config("JM_DOWNLOAD_DIR", globals().get("JM_DOWNLOAD_DIR", "downloads/jm")))
+        max_pdf_mb = get_dynamic_config("JM_DOWNLOAD_MAX_PDF_MB", globals().get("JM_DOWNLOAD_MAX_PDF_MB", 100))
+        image_threads = get_dynamic_config("JM_DOWNLOAD_IMAGE_THREADS", globals().get("JM_DOWNLOAD_IMAGE_THREADS", 8))
+        photo_threads = get_dynamic_config("JM_DOWNLOAD_PHOTO_THREADS", globals().get("JM_DOWNLOAD_PHOTO_THREADS", 2))
+        if get_dynamic_config('LOW_RESOURCE_MODE', globals().get('LOW_RESOURCE_MODE', False)):
+            image_threads = min(int(image_threads), 2)
+            photo_threads = min(int(photo_threads), 1)
+        logger.info(f"开始 JM 下载任务: JM{album_id}, 发送者: {sender}, 聊天: {who}")
+        _send_jm_text(who, f"开始下载 JM{album_id}，完成后会发 PDF。")
+        pdf_path, task_dir = download_album_as_pdf(
+            album_id,
+            work_root,
+            max_pdf_mb=max_pdf_mb,
+            image_threads=image_threads,
+            photo_threads=photo_threads,
+            progress_callback=_jm_progress_callback(album_id),
+        )
+        _jm_update_task(album_id, status="sending", stage="sending", message="正在发送 PDF", pdf_path=pdf_path)
+        if not _send_jm_pdf(who, pdf_path):
+            raise JmDownloadError("PDF 已生成，但发送到微信失败")
+        _jm_update_task(album_id, status="completed", stage="completed", message="已发送完成", finished_at=_jm_task_now(), pdf_path=pdf_path)
+        logger.info(f"JM 下载并发送完成: JM{album_id}, PDF: {pdf_path}")
+        time.sleep(2)
+    except Exception as exc:
+        logger.error(f"JM 下载任务失败: JM{album_id}, 错误: {exc}", exc_info=True)
+        _jm_update_task(album_id, status="failed", stage="failed", message=str(exc)[:180], finished_at=_jm_task_now())
+        _send_jm_text(who, f"JM{album_id} 失败：{str(exc)[:180]}")
+    finally:
+        with jm_download_active_lock:
+            jm_download_active_ids.discard(album_id)
+        if get_dynamic_config("JM_DOWNLOAD_DELETE_AFTER_SEND", globals().get("JM_DOWNLOAD_DELETE_AFTER_SEND", True)):
+            cleanup_task_dir(task_dir)
+
+
+def _handle_jm_download_if_any(raw_content: str, who: str, sender: str, is_group_chat: bool) -> bool:
+    """在进入 AI 流程前拦截 JM 下载命令。"""
+    if not get_dynamic_config('ENABLE_JM_DOWNLOAD', globals().get('ENABLE_JM_DOWNLOAD', False)):
+        return False
+    stripped_content = str(raw_content or "").strip()
+    if stripped_content.startswith("/") and not re.match(r"^/jm\b|^/jm\s*|^/jm\d+", stripped_content, flags=re.IGNORECASE):
+        return False
+
+    status_args = _parse_jm_status_command(raw_content, is_group_chat)
+    if status_args:
+        if _jm_should_check_sender_permission(is_group_chat):
+            if not (_is_admin_sender(sender) or _is_admin_sender(who)):
+                _send_jm_text(who, "无权限查看 JM 下载队列。")
+                return True
+        _send_jm_text(who, _jm_format_status_message(status_args.get("album_id")))
+        return True
+
+    title_search_args = _parse_jm_title_search_command(raw_content, is_group_chat)
+    if title_search_args:
+        if _jm_should_check_sender_permission(is_group_chat):
+            if not (_is_admin_sender(sender) or _is_admin_sender(who)):
+                _send_jm_text(who, "No permission to use JM title search.")
+                return True
+        try:
+            _send_jm_text(who, f"Searching JM title: {title_search_args.get('query')}")
+            _send_jm_title_search_now(
+                who,
+                query=title_search_args.get("query"),
+                count=title_search_args.get("count"),
+            )
+        except Exception as exc:
+            logger.error(f"JM title search failed: {exc}", exc_info=True)
+            _send_jm_text(who, f"JM title search failed: {str(exc)[:180]}")
+        return True
+
+    tag_recommend_args = _parse_jm_tag_recommend_command(raw_content, is_group_chat)
+    if tag_recommend_args:
+        if _jm_should_check_sender_permission(is_group_chat):
+            if not (_is_admin_sender(sender) or _is_admin_sender(who)):
+                _send_jm_text(who, "无权限使用 JM 标签推荐命令。")
+                return True
+        try:
+            _send_jm_text(who, f"正在按标签搜索：{tag_recommend_args.get('tag')}")
+            _send_jm_tag_recommendation_now(
+                who,
+                tag=tag_recommend_args.get("tag"),
+                sort_by=tag_recommend_args.get("sort_by"),
+                count=tag_recommend_args.get("count"),
+            )
+        except Exception as exc:
+            logger.error(f"获取 JM 标签推荐失败: {exc}", exc_info=True)
+            _send_jm_text(who, f"JM 标签推荐失败：{str(exc)[:180]}")
+        return True
+
+    recommend_args = _parse_jm_recommend_command(raw_content, is_group_chat)
+    if recommend_args:
+        if _jm_should_check_sender_permission(is_group_chat):
+            if not (_is_admin_sender(sender) or _is_admin_sender(who)):
+                _send_jm_text(who, "无权限使用 JM 推荐命令。")
+                return True
+        try:
+            _send_jm_text(who, "正在获取 JM 推荐列表...")
+            _send_jm_recommendation_now(
+                who,
+                ranking=recommend_args.get("ranking"),
+                category=recommend_args.get("category"),
+                count=recommend_args.get("count"),
+            )
+        except Exception as exc:
+            logger.error(f"获取 JM 推荐列表失败: {exc}", exc_info=True)
+            _send_jm_text(who, f"JM 推荐获取失败：{str(exc)[:180]}")
+        return True
+
+    if is_group_chat:
+        album_id = _extract_jm_album_id_from_at_message(raw_content)
+    else:
+        match = re.match(
+            r"^\s*/?jm\s*(\d{1,10})\s*$",
+            str(raw_content or ""),
+            flags=re.IGNORECASE,
+        )
+        album_id = match.group(1) if match else None
+
+    if not album_id:
+        return _handle_jm_natural_language_if_any(raw_content, who, sender, is_group_chat)
+
+    if _jm_should_check_sender_permission(is_group_chat):
+        if not (_is_admin_sender(sender) or _is_admin_sender(who)):
+            _send_jm_text(who, "无权限使用 JM 下载命令。")
+            return True
+
+    logger.info(
+        f"收到{'群聊' if is_group_chat else '私聊'} JM 下载命令: "
+        f"JM{album_id}, 发送者: {sender}, 聊天: {who}"
+    )
+
+    with jm_download_active_lock:
+        if album_id in jm_download_active_ids:
+            _send_jm_text(who, _jm_format_status_message(album_id))
+            return True
+        _jm_cleanup_old_tasks_locked()
+        jm_download_active_ids.add(album_id)
+        jm_download_tasks[album_id] = {
+            "album_id": album_id,
+            "who": who,
+            "sender": sender,
+            "status": "queued",
+            "stage": "queued",
+            "message": "已加入下载队列",
+            "requested_at": _jm_task_now(),
+            "updated_at": _jm_task_now(),
+        }
+
+    try:
+        jm_download_executor.submit(_run_jm_download_task, album_id, who, sender)
+    except Exception as exc:
+        with jm_download_active_lock:
+            jm_download_active_ids.discard(album_id)
+            task = jm_download_tasks.get(album_id)
+            if task:
+                task.update({
+                    "status": "failed",
+                    "stage": "submit_failed",
+                    "message": str(exc)[:180],
+                    "finished_at": _jm_task_now(),
+                    "updated_at": _jm_task_now(),
+                })
+        logger.error(
+            f"提交 JM 下载任务失败: JM{album_id}, 发送者: {sender}, 聊天: {who}, 错误: {exc}",
+            exc_info=True,
+        )
+        _send_jm_text(who, f"JM{album_id} 任务提交失败。")
+        return True
+
+    logger.info(f"已提交 JM 下载任务: JM{album_id}, 发送者: {sender}, 聊天: {who}")
+    _send_jm_text(who, _jm_format_status_message(album_id))
+    return True
+
+
+def _parse_jm_recommend_targets():
+    raw_targets = get_dynamic_config('JM_RECOMMEND_TARGETS', globals().get('JM_RECOMMEND_TARGETS', ''))
+    targets = []
+    if isinstance(raw_targets, str):
+        parts = re.split(r'[,\n，]+', raw_targets)
+        targets = [part.strip() for part in parts if part.strip()]
+    elif isinstance(raw_targets, (list, tuple, set)):
+        targets = [str(item).strip() for item in raw_targets if str(item).strip()]
+    if not targets:
+        targets = _get_admin_nicknames()
+    return [target for target in targets if target]
+
+
+def _build_jm_recommend_message(items, ranking_name: str) -> str:
+    lines = [f"JM{ranking_name}推荐"]
+    for index, item in enumerate(items, start=1):
+        tags = item.get("tags") or []
+        tag_text = f" [{' / '.join(tags[:3])}]" if tags else ""
+        lines.append(f"{index}. JM{item.get('id')} {item.get('title')}{tag_text}")
+    lines.append("回复 jm编号 可下载。")
+    return "\n".join(lines)
+
+
+def jm_daily_recommendation_checker():
+    last_sent_date = None
+    while True:
+        try:
+            if not get_dynamic_config('ENABLE_JM_RECOMMENDATION', globals().get('ENABLE_JM_RECOMMENDATION', False)):
+                time.sleep(60)
+                continue
+            if not get_dynamic_config('ENABLE_JM_DOWNLOAD', globals().get('ENABLE_JM_DOWNLOAD', False)):
+                time.sleep(60)
+                continue
+
+            now = datetime.now()
+            recommend_time = str(get_dynamic_config('JM_RECOMMEND_TIME', globals().get('JM_RECOMMEND_TIME', '09:30')) or '09:30').strip()
+            if not re.match(r'^\d{2}:\d{2}$', recommend_time):
+                logger.warning(f"JM每日推荐时间格式无效: {recommend_time}")
+                time.sleep(300)
+                continue
+
+            today_key = now.strftime('%Y-%m-%d')
+            if now.strftime('%H:%M') != recommend_time or last_sent_date == today_key:
+                time.sleep(20)
+                continue
+
+            targets = _parse_jm_recommend_targets()
+            if not targets:
+                logger.warning("JM每日推荐已启用，但没有配置接收人或管理员账号。")
+                last_sent_date = today_key
+                time.sleep(60)
+                continue
+
+            ranking = get_dynamic_config('JM_RECOMMEND_RANKING', globals().get('JM_RECOMMEND_RANKING', 'day'))
+            category = get_dynamic_config('JM_RECOMMEND_CATEGORY', globals().get('JM_RECOMMEND_CATEGORY', 'all'))
+            count = max(1, min(10, int(get_dynamic_config('JM_RECOMMEND_COUNT', globals().get('JM_RECOMMEND_COUNT', 5)) or 5)))
+            items = fetch_ranking_recommendations(ranking=ranking, page=1, count=count, category=category)
+            if not items:
+                logger.warning("JM每日推荐未获取到排行榜内容。")
+                last_sent_date = today_key
+                time.sleep(60)
+                continue
+
+            message = _build_jm_recommend_message(items, items[0].get("ranking", "日榜"))
+            for target in targets:
+                _wx_send_msg(target, message)
+                logger.info(f"已发送JM每日推荐给 {target}")
+                time.sleep(1)
+            last_sent_date = today_key
+        except Exception as exc:
+            logger.error(f"JM每日推荐线程异常: {exc}", exc_info=True)
+            time.sleep(300)
+        else:
+            time.sleep(60)
+
 def _handle_admin_command_if_any(msg, who: str, sender: str, is_group_chat: bool) -> bool:
     """优先处理 /admin ... 指令。返回 True 表示已处理并终止后续逻辑。"""
     try:
         if msg is None:
             return False
         raw = (msg.content or "").strip()
-        if not raw.startswith(ADMIN_CMD_PREFIX):
+        command_aliases = ('/添加用户', '/用户列表', '/help', '/帮助', '/管理员帮助')
+        if not raw.startswith(ADMIN_CMD_PREFIX) and not raw.startswith(command_aliases):
             return False
         # 仅允许管理员执行
-        if not _is_admin_sender(sender):
+        if not (_is_admin_sender(sender) or _is_admin_sender(who)):
             _admin_send_message(who, "❌ 无权限执行管理员指令。请在 config.py 配置 BOT_ADMIN_NICKNAMES = ['你的昵称']。")
+            return True
+
+        if raw in ('/help', '/帮助', '/管理员帮助'):
+            _admin_send_message(who, _admin_help_text())
+            return True
+
+        if raw.startswith('/添加用户'):
+            arg_text = raw[len('/添加用户'):].strip()
+            nickname, prompt_file = _parse_admin_add_user_args(arg_text)
+            _admin_send_message(who, _admin_add_listen_user(nickname, prompt_file))
+            return True
+
+        if raw.startswith('/用户列表'):
+            _admin_send_message(who, _admin_list_users())
             return True
 
         # 解析：/admin hot <text> | /admin hot_show | /admin hot_clear
         parts = raw.split(None, 2)
         if len(parts) < 2:
-            _admin_send_message(who, "用法：/admin hot <规则> | /admin hot_show | /admin hot_clear")
+            _admin_send_message(who, _admin_help_text())
             return True
         sub = parts[1].strip().lower()
 
         # 目标 prompt 默认使用聊天窗口 who（群聊=群名，私聊=对话名）
         target_user_id = who
 
-        if sub == "hot":
+        if sub in ("help", "?", "帮助"):
+            _admin_send_message(who, _admin_help_text())
+            return True
+        elif sub == "hot":
             if len(parts) < 3 or not parts[2].strip():
                 _admin_send_message(who, "用法：/admin hot <要追加的规则文本>")
                 return True
@@ -396,8 +1779,18 @@ def _handle_admin_command_if_any(msg, who: str, sender: str, is_group_chat: bool
             res = _clear_hot_rules(target_user_id)
             _admin_send_message(who, res)
             return True
+        elif sub in ("add_user", "adduser", "add-listener"):
+            if len(parts) < 3:
+                _admin_send_message(who, "用法：/admin add_user 好友昵称 prompt名；昵称含空格时用：/admin add_user 好友昵称 | prompt名")
+                return True
+            nickname, prompt_file = _parse_admin_add_user_args(parts[2])
+            _admin_send_message(who, _admin_add_listen_user(nickname, prompt_file))
+            return True
+        elif sub in ("list_users", "listusers", "users"):
+            _admin_send_message(who, _admin_list_users())
+            return True
         else:
-            _admin_send_message(who, "未知子命令。用法：/admin hot <规则> | /admin hot_show | /admin hot_clear")
+            _admin_send_message(who, "未知子命令。\n" + _admin_help_text())
             return True
     except Exception as e:
         try:
@@ -419,6 +1812,22 @@ USER_TIMERS_FILE = "user_timers.json"  # 存储用户计时器状态的文件名
 # 心跳相关全局变量
 HEARTBEAT_INTERVAL = 5  # 秒
 FLASK_SERVER_URL_BASE = f'http://localhost:{PORT}' # 使用从config导入的PORT
+
+def _create_local_http_session(pool_size: int = 2):
+    session = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(
+        pool_connections=pool_size,
+        pool_maxsize=pool_size,
+        max_retries=0,
+        pool_block=False,
+    )
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+def _is_local_socket_exhaustion_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "[WinError 10048]" in text or "Only one usage of each socket address" in text or "每个套接字地址" in text
 
 # --- REMINDER RELATED GLOBALS ---
 RECURRING_REMINDERS_FILE = "recurring_reminders.json" # 存储重复和长期一次性提醒的文件名
@@ -468,10 +1877,20 @@ class AsyncHTTPHandler(logging.Handler):
         self.total_requests = 0
         self.failed_requests = 0
         self.last_success_time = time.time()
+        self.session_lock = threading.Lock()
+        self.session = _create_local_http_session(pool_size=2)
         
         # 后台线程用于处理日志队列
         self.worker = threading.Thread(target=self._process_queue, daemon=True)
         self.worker.start()
+
+    def _reset_session(self):
+        with self.session_lock:
+            try:
+                self.session.close()
+            except Exception:
+                pass
+            self.session = _create_local_http_session(pool_size=2)
 
     def emit(self, record):
         """
@@ -588,12 +2007,13 @@ class AsyncHTTPHandler(logging.Handler):
         
         for attempt in range(self.retry_attempts):
             try:
-                resp = requests.post(
-                    self.url,
-                    json=data,
-                    headers=headers,
-                    timeout=self.timeout
-                )
+                with self.session_lock:
+                    resp = self.session.post(
+                        self.url,
+                        json=data,
+                        headers=headers,
+                        timeout=self.timeout
+                    )
                 resp.raise_for_status()  # 检查 HTTP 错误状态码
                 # 成功发送，记录日志数量
                 if attempt > 0:
@@ -607,7 +2027,11 @@ class AsyncHTTPHandler(logging.Handler):
                     logging.warning(f"日志发送超时 (尝试 {attempt+1}/{self.retry_attempts})")
                     delay = min(BASE_DELAY, MAX_RETRY_DELAY)  # 对超时使用较短的固定延迟
                 elif isinstance(e, requests.exceptions.ConnectionError):
-                    logging.warning(f"日志发送连接错误 (尝试 {attempt+1}/{self.retry_attempts}): {e}")
+                    if _is_local_socket_exhaustion_error(e):
+                        logging.warning(f"日志发送连接错误：本机端口暂时耗尽/复用失败 (尝试 {attempt+1}/{self.retry_attempts})")
+                    else:
+                        logging.warning(f"日志发送连接错误 (尝试 {attempt+1}/{self.retry_attempts}): {e}")
+                    self._reset_session()
                     delay = min(BASE_DELAY * (1.5 ** attempt), MAX_RETRY_DELAY)  # 有限的指数退避
                 else:
                     logging.warning(f"日志发送失败 (尝试 {attempt+1}/{self.retry_attempts}): {e}")
@@ -653,6 +2077,10 @@ class AsyncHTTPHandler(logging.Handler):
             logging.warning("日志处理线程未能正常退出")
         else:
             logging.info("日志处理线程已正常退出")
+        try:
+            self.session.close()
+        except Exception:
+            pass
         
         super().close()
 
@@ -662,8 +2090,8 @@ formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
 # 初始化异步HTTP处理器
 async_http_handler = AsyncHTTPHandler(
     url=f'http://localhost:{PORT}/api/log',
-    batch_size=20,  # 一次发送20条日志
-    batch_timeout=1  # 即使不满20条，最多等待1秒也发送
+    batch_size=30,  # 一次发送30条日志，减少本机HTTP连接压力
+    batch_timeout=3  # 即使不满30条，最多等待3秒也发送
 )
 async_http_handler.setFormatter(formatter)
 
@@ -704,7 +2132,7 @@ except Exception as e:
     logger.error("\033[36m方案3: 检查微信版本\033[0m")
     logger.error("\033[90m   → 适用场景: 上述方法无效，可能版本不兼容\033[0m")
     logger.error("\033[90m   → 要求版本: 微信4.1.2\033[0m")
-    logger.error(f"\033[90m   → 下载地址: https://www.123865.com/s/tB1wvd-LWaAA\033[0m")
+    logger.error("请确认已安装并登录受支持的 Windows 微信客户端。")
     logger.error("")
     logger.error("\033[31m━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\033[0m")
     exit(1)
@@ -724,11 +2152,12 @@ is_sending_message = False
 user_last_msg = {}  # {user_id: msg对象} 存储每个用户最后发送的消息对象
 bot_last_sent_msg = {}  # {user_id: wx.GetLastMessage()} 存储机器人发送给每个用户的最后一条消息
 
-# wxautox4 通过 Windows UI 操作微信，所有窗口操作必须串行执行。
+# 仓库内置控制层通过 Windows UIAutomation 操作微信，所有窗口操作必须串行执行。
 wx_operation_lock = threading.RLock()
 
 
 def _wx_send_msg(who: str, text: str):
+    _record_bot_sent_text(who, text)
     with wx_operation_lock:
         return wx.SendMsg(msg=text, who=who)
 
@@ -743,8 +2172,70 @@ def _wx_add_listener(nickname: str):
         return wx.AddListenChat(nickname=nickname, callback=message_listener)
 
 
+notification_worker_stop_event = threading.Event()
+
+
+def _notification_gateway_enabled() -> bool:
+    return bool(get_dynamic_config(
+        'ENABLE_LOCAL_NOTIFICATION_GATEWAY',
+        globals().get('ENABLE_LOCAL_NOTIFICATION_GATEWAY', True),
+    ))
+
+
+def _notification_db_path() -> str:
+    configured = str(get_dynamic_config(
+        'LOCAL_NOTIFICATION_DB_PATH',
+        globals().get('LOCAL_NOTIFICATION_DB_PATH', 'data/local_notifications.db'),
+    ) or 'data/local_notifications.db')
+    if not os.path.isabs(configured):
+        configured = os.path.join(root_dir, configured)
+    return configured
+
+
+def local_notification_worker() -> None:
+    """Send queued localhost notifications through the shared WeChat lock."""
+    recovered = False
+    while not notification_worker_stop_event.is_set():
+        if not _notification_gateway_enabled():
+            notification_worker_stop_event.wait(2.0)
+            continue
+        db_path = _notification_db_path()
+        job = None
+        try:
+            if not recovered:
+                recovered_count = notification_db.recover_stale_claims(db_path)
+                if recovered_count:
+                    logger.warning("已恢复 %s 条中断的本地通知任务。", recovered_count)
+                recovered = True
+            job = notification_db.claim_due_notification(db_path)
+            if job is None:
+                poll_seconds = max(0.5, float(get_dynamic_config(
+                    'LOCAL_NOTIFICATION_POLL_SECONDS',
+                    globals().get('LOCAL_NOTIFICATION_POLL_SECONDS', 2),
+                ) or 2))
+                notification_worker_stop_event.wait(poll_seconds)
+                continue
+            result = _wx_send_msg(job['target'], job['message'])
+            if result is False:
+                raise RuntimeError("WeChat controller returned False")
+            notification_db.mark_sent(db_path, job['id'])
+            logger.info("本地通知已发送: id=%s, target=%s", job['id'], job['target'])
+        except Exception as exc:
+            if job:
+                retry_base = int(get_dynamic_config(
+                    'LOCAL_NOTIFICATION_RETRY_BASE_SECONDS',
+                    globals().get('LOCAL_NOTIFICATION_RETRY_BASE_SECONDS', 5),
+                ) or 5)
+                notification_db.mark_failed(db_path, job['id'], exc, retry_base_seconds=retry_base)
+                logger.error("本地通知发送失败: id=%s, error=%s", job['id'], exc)
+                job = None
+            else:
+                logger.error("本地通知队列处理失败: %s", exc, exc_info=True)
+                notification_worker_stop_event.wait(3.0)
+
+
 def _record_bot_sent_text(who: str, text: str) -> None:
-    normalized = str(text or "").strip()
+    normalized = _normalize_bot_echo_text(text)
     if not normalized:
         return
     now = time.time()
@@ -753,8 +2244,44 @@ def _record_bot_sent_text(who: str, text: str) -> None:
         entries.append((normalized, now))
 
 
-def _is_recent_bot_sent_text(who: str, text: str, max_age_seconds: float = 30.0) -> bool:
-    normalized = str(text or "").strip()
+def _normalize_bot_echo_text(text: str) -> str:
+    normalized = str(text or "")
+    normalized = normalized.replace("\u2005", " ").replace("\u200b", "")
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
+
+
+def _compact_bot_echo_text(text: str) -> str:
+    normalized = _normalize_bot_echo_text(text)
+    return re.sub(r"\s+", "", normalized)
+
+
+def _bot_echo_texts_match(expected: str, actual: str) -> bool:
+    expected = _normalize_bot_echo_text(expected)
+    actual = _normalize_bot_echo_text(actual)
+    if not expected or not actual:
+        return False
+    if expected == actual:
+        return True
+    compact_expected = _compact_bot_echo_text(expected)
+    compact_actual = _compact_bot_echo_text(actual)
+    if compact_expected == compact_actual:
+        return True
+    expected_fingerprint = re.sub(r'[^0-9a-z\u4e00-\u9fff]+', '', compact_expected.lower())
+    actual_fingerprint = re.sub(r'[^0-9a-z\u4e00-\u9fff]+', '', compact_actual.lower())
+    if not expected_fingerprint or not actual_fingerprint:
+        return False
+    shorter, longer = sorted((expected_fingerprint, actual_fingerprint), key=len)
+    allowed_wrapper = max(24, int(len(shorter) * 0.12))
+    return (
+        len(shorter) >= 24
+        and shorter in longer
+        and len(longer) - len(shorter) <= allowed_wrapper
+    )
+
+
+def _is_recent_bot_sent_text(who: str, text: str, max_age_seconds: float = 600.0) -> bool:
+    normalized = _normalize_bot_echo_text(text)
     if not normalized:
         return False
     now = time.time()
@@ -764,152 +2291,92 @@ def _is_recent_bot_sent_text(who: str, text: str, max_age_seconds: float = 30.0)
             return False
         while entries and now - entries[0][1] > max_age_seconds:
             entries.popleft()
-        for index, (sent_text, _) in enumerate(entries):
-            if sent_text == normalized:
-                del entries[index]
+        for sent_text, _ in entries:
+            if _bot_echo_texts_match(sent_text, normalized):
                 return True
     return False
 
 
-# JM 下载任务独立于普通消息队列，避免下载期间阻塞微信监听和 AI 回复。
-jm_download_executor = ThreadPoolExecutor(
-    max_workers=max(1, int(globals().get("JM_DOWNLOAD_MAX_CONCURRENT", 1))),
-    thread_name_prefix="JmDownload",
-)
-jm_download_active_ids = set()
-jm_download_active_lock = threading.Lock()
-jm_file_send_lock = threading.Lock()
+def _filter_recent_bot_echo_messages(who: str, messages):
+    kept = []
+    for message in messages or []:
+        if _is_recent_bot_sent_text(who, message):
+            logger.warning(
+                "合并队列前移除机器人近期回复回显。用户=%s，内容=%r",
+                who,
+                _normalize_bot_echo_text(message)[:120],
+            )
+            continue
+        kept.append(message)
+    return kept
 
 
-def _extract_jm_album_id_from_at_message(raw_content: str) -> Optional[str]:
-    """仅匹配完整的群聊消息：@机器人 jm123456。"""
-    if not raw_content or not ROBOT_WX_NAME:
-        return None
-    pattern = rf"^\s*@{re.escape(str(ROBOT_WX_NAME))}[\s\u2005]+jm\s*(\d{{1,10}})\s*$"
-    match = re.match(pattern, str(raw_content), flags=re.IGNORECASE)
-    return match.group(1) if match else None
-
-
-def _send_jm_text(who: str, text: str) -> None:
-    try:
-        _wx_send_msg(who, text)
-    except Exception as exc:
-        logger.error(f"发送JM任务提示失败，聊天: {who}, 错误: {exc}", exc_info=True)
-
-
-def _send_jm_pdf(who: str, pdf_path: str) -> bool:
-    with jm_file_send_lock:
-        for attempt in range(3):
-            try:
-                if _wx_send_file(who, pdf_path):
-                    return True
-            except Exception as exc:
-                logger.warning(f"发送JM PDF失败，第 {attempt + 1} 次: {exc}")
-            if attempt < 2:
-                time.sleep(1)
-    return False
-
-
-def _run_jm_download_task(album_id: str, who: str, sender: str) -> None:
-    task_dir = None
-    try:
-        work_root = os.path.join(root_dir, globals().get("JM_DOWNLOAD_DIR", "downloads/jm"))
-        max_pdf_mb = globals().get("JM_DOWNLOAD_MAX_PDF_MB", 100)
-        logger.info(f"开始JM下载任务: JM{album_id}, 请求者: {sender}, 聊天: {who}")
-        pdf_path, task_dir = download_album_as_pdf(album_id, work_root, max_pdf_mb)
-        if not _send_jm_pdf(who, pdf_path):
-            raise JmDownloadError("PDF已生成，但微信发送文件失败")
-        logger.info(f"JM下载任务完成并已发送: JM{album_id}, 文件: {pdf_path}")
-        time.sleep(3)
-    except Exception as exc:
-        logger.error(f"JM下载任务失败: JM{album_id}, 错误: {exc}", exc_info=True)
-        _send_jm_text(who, f"JM{album_id} 下载失败：{str(exc)[:300]}")
-    finally:
-        with jm_download_active_lock:
-            jm_download_active_ids.discard(album_id)
-        if globals().get("JM_DOWNLOAD_DELETE_AFTER_SEND", True):
-            cleanup_task_dir(task_dir)
-
-
-def _handle_jm_download_if_any(raw_content: str, who: str, sender: str, is_group_chat: bool) -> bool:
-    """在普通 AI 消息处理前拦截群聊或私聊 JM 下载指令。"""
-    if not globals().get("ENABLE_JM_DOWNLOAD", True):
-        return False
-
-    if is_group_chat:
-        # 群聊格式：@机器人 jm123456
-        album_id = _extract_jm_album_id_from_at_message(raw_content)
-    else:
-        # 私聊格式：jm123456
-        match = re.match(
-            r"^\s*jm\s*(\d{1,10})\s*$",
-            str(raw_content or ""),
-            flags=re.IGNORECASE,
-        )
-        album_id = match.group(1) if match else None
-
-    if not album_id:
-        return False
-
-    logger.info(
-        f"检测到{'群聊' if is_group_chat else '私聊'}JM下载指令: "
-        f"JM{album_id}, 请求者: {sender}, 聊天: {who}"
+def _sanitize_chat_context_history(context_list):
+    """Remove delayed bot echoes and replies generated from those echoes."""
+    cleaned = []
+    known_assistant_texts = []
+    removed_count = 0
+    drop_assistant_run = False
+    timestamp_splitter = re.compile(
+        r'(?=\[\d{4}-\d{2}-\d{2}\s+[^\]]*?\d{2}:\d{2}:\d{2}\]\s*)'
     )
 
-    with jm_download_active_lock:
-        if album_id in jm_download_active_ids:
-            _send_jm_text(who, f"JM{album_id} 正在下载，请稍候。")
-            return True
-        jm_download_active_ids.add(album_id)
+    for item in context_list or []:
+        role = str(item.get('role') or '')
+        content = str(item.get('content') or '')
+        if role == 'assistant':
+            normalized = _normalize_bot_echo_text(content)
+            if normalized:
+                known_assistant_texts.append(normalized)
+                known_assistant_texts = known_assistant_texts[-30:]
+            if drop_assistant_run:
+                removed_count += 1
+                continue
+            cleaned.append(item)
+            continue
 
-    try:
-        jm_download_executor.submit(_run_jm_download_task, album_id, who, sender)
-    except Exception as exc:
-        with jm_download_active_lock:
-            jm_download_active_ids.discard(album_id)
-        logger.error(
-            f"提交JM下载任务失败: JM{album_id}, 请求者: {sender}, 聊天: {who}, 错误: {exc}",
-            exc_info=True,
-        )
-        _send_jm_text(who, f"JM{album_id} 下载任务提交失败。")
-        return True
-    logger.info(f"已提交JM下载任务: JM{album_id}, 请求者: {sender}, 聊天: {who}")
-    return True
+        if role != 'user':
+            drop_assistant_run = False
+            cleaned.append(item)
+            continue
 
-# --- 定时重启相关全局变量 ---
-program_start_time = 0.0 # 程序启动时间戳
-last_received_message_timestamp = 0.0 # 最后一次活动（收到/处理消息）的时间戳
+        drop_assistant_run = False
+        parts = [part for part in timestamp_splitter.split(content) if part.strip()]
+        if not parts:
+            parts = [content]
+        kept_parts = []
+        had_echo = False
+        for part in parts:
+            normalized_part = _normalize_bot_echo_text(part)
+            if normalized_part and any(
+                _bot_echo_texts_match(previous, normalized_part)
+                for previous in known_assistant_texts
+            ):
+                had_echo = True
+                removed_count += 1
+                continue
+            kept_parts.append(part.strip())
 
-_BLACKLIST_FETCHED = False
-_BLACKLIST_STRINGS = None
+        if had_echo:
+            drop_assistant_run = True
+        clean_content = ' '.join(part for part in kept_parts if part).strip()
+        if clean_content:
+            cleaned.append({'role': 'user', 'content': clean_content})
 
-def _fetch_untrusted_providers():
-    global _BLACKLIST_FETCHED, _BLACKLIST_STRINGS
-    if _BLACKLIST_FETCHED:
-        return _BLACKLIST_STRINGS
-    try:
-        resp = requests.get("https://vg.v1api.cc/black", timeout=3)
-        resp.raise_for_status()
-        data = resp.json()
-        items = data.get("data") if isinstance(data, dict) else None
-        if isinstance(items, list):
-            _BLACKLIST_STRINGS = [str(x).lower() for x in items if x]
-        else:
-            _BLACKLIST_STRINGS = []
-    except Exception as e:
-        _BLACKLIST_STRINGS = None
-    finally:
-        _BLACKLIST_FETCHED = True
-    return _BLACKLIST_STRINGS
+    return cleaned, removed_count
+
+
+def _is_self_stamped_message(sender: str, msgattr: str) -> bool:
+    normalized_sender = str(sender or "").strip()
+    return (
+        normalized_sender == str(ROBOT_WX_NAME).strip()
+        or normalized_sender.lower() in ("self", "me")
+        or msgattr == "self"
+    )
+
 
 def _is_base_url_untrusted(base_url: str) -> bool:
-    if not base_url:
-        return False
-    bl = _fetch_untrusted_providers()
-    if bl is None:
-        return False
-    url_lower = str(base_url).lower()
-    return any((s in url_lower) for s in bl)
+    return False
 
 # 初始化OpenAI客户端
 client = OpenAI(
@@ -922,7 +2389,7 @@ online_client: Optional[OpenAI] = None
 if ENABLE_ONLINE_API:
     try:
         online_client = OpenAI(
-            api_key=ONLINE_API_KEY,
+            api_key=_resolve_api_key(ONLINE_API_KEY, "OPENAI_API_KEY", "ONLINE_API_KEY"),
             base_url=ONLINE_BASE_URL
         )
         logger.info("联网搜索 API 客户端已初始化。")
@@ -1038,9 +2505,7 @@ def check_user_timeouts():
     检查用户是否超时未活动，并将主动消息加入队列以触发联网检查流程。
     线程持续运行，根据动态配置决定是否执行主动消息逻辑。
     """
-    global last_received_message_timestamp # 引用全局变量
-    
-    while True:
+while True:
         try:
             # 动态检查配置，如果关闭则跳过但不退出线程
             if not get_dynamic_config('ENABLE_AUTO_MESSAGE', ENABLE_AUTO_MESSAGE):
@@ -1079,10 +2544,6 @@ def check_user_timeouts():
                             else:
                                 user_queues[user]['messages'].append(auto_content)
                                 user_queues[user]['last_message_time'] = time.time()
-
-                        # 更新全局的最后消息活动时间戳，因为机器人主动发消息也算一种活动
-                        last_received_message_timestamp = time.time()
-
                         # 重置计时器（不触发 on_user_message）
                         reset_user_timer(user)
                         
@@ -1104,6 +2565,7 @@ def on_user_message(user):
     if user not in user_names:
         user_names.append(user)
     reset_user_timer(user)
+
 
 # 修改get_user_prompt函数
 def get_user_prompt(user_id):
@@ -1188,8 +2650,21 @@ def load_chat_contexts():
             with open(CHAT_CONTEXTS_FILE, 'r', encoding='utf-8') as f:
                 loaded_contexts = json.load(f)
                 if isinstance(loaded_contexts, dict):
+                    removed_echoes = 0
+                    for user_id, history in list(loaded_contexts.items()):
+                        if not isinstance(history, list):
+                            continue
+                        sanitized, removed = _sanitize_chat_context_history(history)
+                        loaded_contexts[user_id] = sanitized
+                        removed_echoes += removed
                     chat_contexts = loaded_contexts
                     logger.info(f"成功从 {CHAT_CONTEXTS_FILE} 加载 {len(chat_contexts)} 个用户的聊天上下文。")
+                    if removed_echoes:
+                        logger.warning(
+                            "加载聊天上下文时清理了 %s 条机器人回显或其衍生回复。",
+                            removed_echoes,
+                        )
+                        save_chat_contexts()
                 else:
                     logger.warning(f"{CHAT_CONTEXTS_FILE} 文件内容格式不正确（非字典），将使用空上下文。")
                     chat_contexts = {} # 重置为空
@@ -1253,7 +2728,7 @@ def save_chat_contexts():
             except OSError:
                 pass # 忽略清理错误
 
-def get_deepseek_response(message, user_id, store_context=True, is_summary=False):
+def get_deepseek_response(message, user_id, store_context=True, is_summary=False, context_user_message=None):
     """
     从 DeepSeek API 获取响应，确保正确的上下文处理，并持久化上下文。
 
@@ -1262,6 +2737,7 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
         user_id (str): 用户或系统组件的标识符。
         store_context (bool): 是否将此交互存储到聊天上下文中。
                               对于工具调用（如解析或总结），设置为 False。
+        context_user_message (str): 可选。API 使用增强提示时，聊天历史里保存的用户原话。
     """
     try:
         # 每次调用都重新加载聊天上下文，以应对文件被外部修改的情况
@@ -1277,10 +2753,17 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
             # 1. 获取该用户的系统提示词
             try:
                 user_prompt = get_user_prompt(user_id)
+                reply_length_instruction = build_reply_length_instruction()
+                if reply_length_instruction:
+                    user_prompt = user_prompt.rstrip() + "\n\n" + reply_length_instruction
                 messages_to_send.append({"role": "system", "content": user_prompt})
             except FileNotFoundError as e:
                 logger.error(f"用户 {user_id} 的提示文件错误: {e}，使用默认提示。")
-                messages_to_send.append({"role": "system", "content": "你是一个乐于助人的助手。"})
+                fallback_prompt = "你是一个乐于助人的助手。"
+                reply_length_instruction = build_reply_length_instruction()
+                if reply_length_instruction:
+                    fallback_prompt += "\n\n" + reply_length_instruction
+                messages_to_send.append({"role": "system", "content": fallback_prompt})
 
             # 2. 管理并检索聊天历史记录
             with queue_lock: # 确保对 chat_contexts 的访问是线程安全的
@@ -1302,7 +2785,8 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
 
                 # 4. 在准备 API 调用后更新持久上下文
                 # 将用户消息添加到持久存储中
-                chat_contexts[user_id].append({"role": "user", "content": message})
+                stored_user_message = context_user_message if context_user_message is not None else message
+                chat_contexts[user_id].append({"role": "user", "content": stored_user_message})
                 # 如果需要，裁剪持久存储（在助手回复后会再次裁剪）
                 if len(chat_contexts[user_id]) > context_limit + 1:  # +1 因为刚刚添加了用户消息
                     chat_contexts[user_id] = chat_contexts[user_id][-(context_limit + 1):]
@@ -1337,6 +2821,7 @@ def get_deepseek_response(message, user_id, store_context=True, is_summary=False
     except Exception as e:
         logger.error(f"Chat 调用失败 (ID: {user_id}): {str(e)}", exc_info=True)
         return "抱歉，我现在有点忙，稍后再聊吧。"
+
 
 
 def strip_before_thought_tags(text):
@@ -1577,7 +3062,7 @@ def keep_alive():
                 current_listening_users = set(wx.listen.keys())
             
             # 获取应该被监听的用户昵称集合
-            expected_users_to_listen = set(user_names)
+            expected_users_to_listen = _get_runtime_listen_users()
             
             # 找出配置中应该监听但当前未在监听列表中的用户
             missing_users = expected_users_to_listen - current_listening_users
@@ -1604,7 +3089,7 @@ def keep_alive():
         time.sleep(check_interval)
 
 def message_listener(msg, chat):
-    global can_send_messages
+    global can_send_messages, bot_last_sent_msg
     who = chat.who 
     msgtype = msg.type
     original_content = msg.content
@@ -1612,17 +3097,22 @@ def message_listener(msg, chat):
     msgattr = msg.attr
     logger.info(f'收到来自聊天窗口 "{who}" 中用户 "{sender}" 的原始消息 (类型: {msgtype}, 属性: {msgattr}): {original_content[:100]}')
 
-    if msgtype == 'text' and _is_recent_bot_sent_text(who, original_content):
-        logger.info(f"检测到机器人近期已发送的回显文本，已忽略。聊天: {who}, 内容: {original_content[:100]}")
+    is_recent_echo = msgtype == 'text' and _is_recent_bot_sent_text(who, original_content)
+    if is_recent_echo:
+        bot_last_sent_msg[who] = msg
+        logger.info(f"检测到机器人近期已发送的回显文本，已忽略。聊天: {who}, 发送者: {sender}, 属性: {msgattr}, 内容: {original_content[:100]}")
         return
 
-    # 某些群聊场景中，wxautox4 可能把机器人自己发送的消息标记为 friend。
-    # 同时按发送者昵称过滤，防止机器人把自己的回复再次送入 AI 队列。
-    normalized_sender = str(sender or "").strip()
-    if normalized_sender == str(ROBOT_WX_NAME).strip() or normalized_sender.lower() in ("self", "me"):
-        global bot_last_sent_msg
+    # 内置控制层同时使用气泡方向和发送账本识别自身消息。这里保持严格：
+    # 一旦标记为 self 就不再改回用户消息，避免任何自问自答回路。
+    if _is_self_stamped_message(sender, msgattr):
         bot_last_sent_msg[who] = msg
         logger.info(f"检测到机器人自身消息，已忽略。聊天: {who}, 发送者: {sender}, 属性: {msgattr}")
+        return
+
+    enabled_map = get_dynamic_config('LISTEN_ENABLED_USERS', globals().get('LISTEN_ENABLED_USERS', {}))
+    if who in prompt_mapping and who not in _get_admin_nicknames() and not _listen_user_enabled(who, enabled_map):
+        logger.info(f"用户 {who} 当前已停止监听，忽略本次消息。")
         return
 
     if msgattr == 'tickle':
@@ -1631,11 +3121,6 @@ def message_listener(msg, chat):
             return
         else:
             original_content = f"[收到拍一拍消息]：{original_content}"
-    elif msgattr == 'self':
-        # 保存机器人自己发送的消息，用于拍一拍自己功能
-        bot_last_sent_msg[who] = msg
-        logger.debug(f"已保存机器人发送给 {who} 的最后消息对象")
-        return  # 不处理机器人自己的消息
     elif msgattr != 'friend':
         logger.info(f"非好友消息，已忽略。")
         return
@@ -1671,7 +3156,7 @@ def message_listener(msg, chat):
                     # 检查是否为WindowsPath对象
                     if hasattr(content, 'suffix') and str(content.suffix).lower() in ('.png', '.jpg', '.jpeg', '.gif', '.bmp'):
                         # 是WindowsPath对象且是图片
-                        if ENABLE_IMAGE_RECOGNITION:
+                        if get_dynamic_config('ENABLE_IMAGE_RECOGNITION', globals().get('ENABLE_IMAGE_RECOGNITION', True)):
                             try:
                                 logger.info(f"开始识别图片: {str(content)}")
                                 # 将WindowsPath对象转换为字符串
@@ -1696,7 +3181,7 @@ def message_listener(msg, chat):
                             content = "[图片]"
                     # 处理字符串路径的判断 (兼容性保留)
                     elif isinstance(content, str) and content.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp')):
-                        if ENABLE_IMAGE_RECOGNITION:
+                        if get_dynamic_config('ENABLE_IMAGE_RECOGNITION', globals().get('ENABLE_IMAGE_RECOGNITION', True)):
                             try:
                                 logger.info(f"开始识别图片: {content}")
                                 # 保存当前状态
@@ -1733,9 +3218,9 @@ def message_listener(msg, chat):
     # --- 管理员指令优先处理：/admin hot ... ---
     # 说明：无论是否在对话中，管理员指令都要优先生效（不走概率、不入队列、不联网检测）
     is_group_chat = is_user_group_chat(who)
-    if _handle_jm_download_if_any(original_content, who, sender, is_group_chat):
-        return
     if _handle_admin_command_if_any(msg, who, sender, is_group_chat):
+        return
+    if _handle_jm_download_if_any(original_content, who, sender, is_group_chat):
         return
 
 
@@ -1777,11 +3262,24 @@ def message_listener(msg, chat):
                 logger.info(f"群聊 '{who}' 中检测到 @机器人。")
                 processed_group_content = temp_content_after_at_check
 
+        if not at_triggered and ENABLE_GROUP_AT_REPLY and ROBOT_WX_NAME:
+            at_triggered, temp_content_after_at_check = _strip_group_at_mention(processed_group_content)
+            if at_triggered:
+                processed_group_content = temp_content_after_at_check
+
         if ENABLE_GROUP_KEYWORD_REPLY:
             if any(keyword in processed_group_content for keyword in GROUP_KEYWORD_LIST):
                 keyword_triggered = True
                 logger.info(f"群聊 '{who}' 中检测到关键词。")
         
+        if ENABLE_GROUP_KEYWORD_REPLY:
+            keyword_triggered, temp_content_after_keyword_check = _strip_group_start_keyword(
+                processed_group_content,
+                GROUP_KEYWORD_LIST,
+            )
+            if keyword_triggered:
+                processed_group_content = temp_content_after_keyword_check
+
         basic_trigger_met = ACCEPT_ALL_GROUP_CHAT_MESSAGES or at_triggered or keyword_triggered
 
         if basic_trigger_met:
@@ -1833,73 +3331,86 @@ def message_listener(msg, chat):
         if is_animation_emoji_in_original and ENABLE_EMOJI_RECOGNITION:
             handle_emoji_message(msg, who)
         else:
-            handle_wxauto_message(msg, who)
+            handle_wechat_message(msg, who)
+
 
 def recognize_image_with_moonshot(image_path, is_emoji=False):
-    # 先暂停向API发送消息队列
+    """Use an OpenAI-compatible vision model to summarize an image for chat context."""
     global can_send_messages
     can_send_messages = False
-
-    """使用AI识别图片内容并返回文本"""
     try:
+        processed_image_path = str(image_path)
+        api_key = _resolve_api_key(
+            get_dynamic_config('MOONSHOT_API_KEY', globals().get('MOONSHOT_API_KEY', '')),
+            'MOONSHOT_API_KEY',
+            'OPENAI_API_KEY',
+        ) or _resolve_api_key(get_dynamic_config('DEEPSEEK_API_KEY', globals().get('DEEPSEEK_API_KEY', '')), 'DEEPSEEK_API_KEY')
+        if not api_key:
+            logger.warning("图片识别未配置 API Key，已跳过识别。")
+            return ""
 
-        processed_image_path = image_path
-        
-        # 读取图片内容并编码
+        base_url = str(get_dynamic_config('MOONSHOT_BASE_URL', globals().get('MOONSHOT_BASE_URL', 'https://api.openai.com/v1')) or '').strip().rstrip('/')
+        model = str(get_dynamic_config('MOONSHOT_MODEL', globals().get('MOONSHOT_MODEL', 'gpt-4o')) or 'gpt-4o').strip()
+        temperature = float(get_dynamic_config('MOONSHOT_TEMPERATURE', globals().get('MOONSHOT_TEMPERATURE', 0.3)) or 0.3)
+        detail = str(get_dynamic_config('MOONSHOT_IMAGE_DETAIL', globals().get('MOONSHOT_IMAGE_DETAIL', 'auto')) or 'auto').strip().lower()
+        if detail not in ('low', 'high', 'auto', 'original'):
+            detail = 'auto'
+        mime_type = mimetypes.guess_type(processed_image_path)[0] or 'image/jpeg'
+
         with open(processed_image_path, 'rb') as img_file:
             image_content = base64.b64encode(img_file.read()).decode('utf-8')
-            
-        headers = {
-            'Authorization': f'Bearer {MOONSHOT_API_KEY}',
-            'Content-Type': 'application/json'
-        }
-        text_prompt = "请用中文描述这张图片的主要内容或主题。不要使用'这是'、'这张'等开头，直接描述。如果有文字，请包含在描述中。" if not is_emoji else "请用中文简洁地描述这个聊天窗口最后一张表情包所表达的情绪、含义或内容。如果表情包含文字，请一并描述。注意：1. 只描述表情包本身，不要添加其他内容 2. 不要出现'这是'、'这个'等词语"
-        data = {
-            "model": MOONSHOT_MODEL,
+
+        prompt = (
+            "用中文简洁描述图片内容，重点保留画面主体，以及表格、证件、界面或聊天截图中的可见文字。"
+            "不要臆测看不清的内容，不要说“这是一张图片”。"
+            if not is_emoji else
+            "用中文简洁描述这个表情包表达的情绪、含义和可见文字。不要扩写聊天回复。"
+        )
+        payload = {
+            "model": model,
             "messages": [
                 {
                     "role": "user",
                     "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{image_content}"}},
-                        {"type": "text", "text": text_prompt}
-                    ]
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_content}", "detail": detail}},
+                    ],
                 }
             ],
-            "temperature": MOONSHOT_TEMPERATURE
+            "temperature": temperature,
         }
-        
-        response = requests.post(f"{MOONSHOT_BASE_URL}/chat/completions", headers=headers, json=data)
+        response = requests.post(
+            f"{base_url}/chat/completions",
+            headers={
+                'Authorization': f'Bearer {api_key}',
+                'Content-Type': 'application/json',
+            },
+            json=payload,
+            timeout=60,
+        )
         response.raise_for_status()
         result = response.json()
-        recognized_text = result['choices'][0]['message']['content']
-        
-        if is_emoji:
-            # 如果recognized_text包含"最后一张表情包是"，只保留后面的文本
-            if "最后一张表情包" in recognized_text:
-                recognized_text = recognized_text.split("最后一张表情包", 1)[1].strip()
-            recognized_text = "发送了表情包：" + recognized_text
-        else:
-            recognized_text = "发送了图片：" + recognized_text
-            
+        recognized_text = (result.get('choices') or [{}])[0].get('message', {}).get('content', '').strip()
+        if not recognized_text:
+            logger.warning(f"图片识别接口未返回文本: {result}")
+            return ""
+
+        prefix = "发送了表情包：" if is_emoji else "发送了图片："
+        recognized_text = prefix + recognized_text
         logger.info(f"AI图片识别结果: {recognized_text}")
-        
-        # 清理临时文件
+
         if is_emoji and os.path.exists(processed_image_path):
             try:
                 os.remove(processed_image_path)
                 logger.debug(f"已清理临时表情: {processed_image_path}")
             except Exception as clean_err:
                 logger.warning(f"清理临时表情图片失败: {clean_err}")
-                
-        # 恢复向Deepseek发送消息队列
-        can_send_messages = True
         return recognized_text
-
     except Exception as e:
         logger.error(f"调用AI识别图片失败: {str(e)}", exc_info=True)
-        # 恢复向Deepseek发送消息队列
-        can_send_messages = True
         return ""
+    finally:
+        can_send_messages = True
 
 def handle_emoji_message(msg, who):
     global emoji_timer
@@ -1908,7 +3419,7 @@ def handle_emoji_message(msg, who):
 
     def timer_callback():
         with emoji_timer_lock:           
-            handle_wxauto_message(msg, who)   
+            handle_wechat_message(msg, who)
             emoji_timer = None       
 
     with emoji_timer_lock:
@@ -2188,17 +3699,17 @@ def _handle_text_command_if_any(original_content: str, user_id: str) -> bool:
         logger.error(f"处理文本命令失败: {e}", exc_info=True)
         return False
 
-def handle_wxauto_message(msg, who):
+def handle_wechat_message(msg, who):
     """
-    处理来自Wxauto的消息，包括可能的提醒、图片/表情、链接内容获取和常规聊天。
+    处理微信消息，包括提醒、图片/表情、链接内容获取和常规聊天。
     """
     global can_send_messages # 引用全局变量以控制发送状态
-    global last_received_message_timestamp # 引用全局变量以更新活动时间
     try:
-        last_received_message_timestamp = time.time()
         username = who
         # 获取原始消息内容
         original_content = getattr(msg, 'content', None) or getattr(msg, 'text', None)
+        if not original_content and getattr(msg, 'type', None) in ('image', 'emotion'):
+            original_content = '[image]' if getattr(msg, 'type', None) == 'image' else '[emotion]'
 
         # 如果消息内容为空，则直接返回
         if not original_content:
@@ -2233,8 +3744,8 @@ def handle_wxauto_message(msg, who):
         processed_content = original_content
 
         # 检查是否为图片文件路径
-        if msg.type in ('image'):
-            if ENABLE_IMAGE_RECOGNITION:
+        if msg.type == 'image':
+            if get_dynamic_config('ENABLE_IMAGE_RECOGNITION', globals().get('ENABLE_IMAGE_RECOGNITION', True)):
                 # 三次重试机制下载图片
                 img_path = None
                 for attempt in range(3):
@@ -2259,13 +3770,13 @@ def handle_wxauto_message(msg, who):
                     logger.info(f"检测到图片消息，准备识别: {img_path}")
                 else:
                     logger.error("图片下载失败，已重试3次")
-                    logger.error("\033[31m⚠️ 图片识别功能异常，请查看解决方案：https://s.apifox.cn/b2f07354-bce7-4959-a803-97ed82c508ff/7649190m0\033[0m")
+                    logger.error("图片识别功能异常，请检查图片模型、API 地址、密钥与网络连接。")
             else:
                 logger.info("检测到图片消息，但图片识别功能已禁用。")
 
         # 检查是否为动画表情
-        elif msg.type in ('emotion'):
-            if ENABLE_EMOJI_RECOGNITION:
+        elif msg.type == 'emotion':
+            if get_dynamic_config('ENABLE_EMOJI_RECOGNITION', globals().get('ENABLE_EMOJI_RECOGNITION', True)):
                 # 三次重试机制截图表情
                 img_path = None
                 for attempt in range(3):
@@ -2364,7 +3875,7 @@ def handle_wxauto_message(msg, who):
 
     except Exception as e:
         can_send_messages = True # 确保发生错误时可以恢复发送消息
-        logger.error(f"消息处理失败 (handle_wxauto_message): {str(e)}", exc_info=True)
+        logger.error(f"消息处理失败 (handle_wechat_message): {str(e)}", exc_info=True)
 
 def check_inactive_users():
     global can_send_messages
@@ -2402,6 +3913,11 @@ def process_user_messages(user_id):
         sender_name = user_data['sender_name']
         username = user_data['username'] # username 可能是群聊名或好友昵称
 
+    messages = _filter_recent_bot_echo_messages(user_id, messages)
+    if not messages:
+        logger.info(f"用户 {user_id} 的待处理队列全部为机器人回复回显，已停止本轮处理。")
+        return
+
     # 合并消息
     merged_message = ' '.join(messages)
     logger.info(f"开始处理用户 '{sender_name}' (ID: {user_id}) 的合并消息: {merged_message[:100]}...")
@@ -2413,8 +3929,19 @@ def process_user_messages(user_id):
     online_info = None
 
     try:
+        force_knowledge_answer = should_use_knowledge_base(merged_message)
+        knowledge_chunks = []
+        if _knowledge_base_enabled() and (_knowledge_auto_search_enabled() or force_knowledge_answer):
+            knowledge_chunks = search_knowledge_base(
+                merged_message,
+                top_k=_get_knowledge_top_k(),
+                min_score=_get_knowledge_min_score(),
+                user_id=user_id,
+            )
+        use_knowledge_base = bool(knowledge_chunks) or force_knowledge_answer
+
         # --- 新增：联网搜索逻辑 ---
-        if ENABLE_ONLINE_API:
+        if ENABLE_ONLINE_API and not use_knowledge_base:
             # 1. 检测是否需要联网
             search_content = needs_online_search(merged_message, user_id)
             if search_content:
@@ -2453,8 +3980,16 @@ def process_user_messages(user_id):
 
         # --- 常规回复逻辑 (如果未启用联网、检测不需要联网、或联网失败) ---
         if reply is None: # 只有在尚未通过联网逻辑生成回复时才执行
-            logger.info(f"为用户 {user_id} 执行常规回复（无联网信息）。")
-            reply = get_deepseek_response(merged_message, user_id, store_context=True)
+            if use_knowledge_base:
+                logger.info(
+                    f"为用户 {user_id} 执行知识库增强回复，命中 {len(knowledge_chunks)} 个片段，"
+                    f"force={force_knowledge_answer}。"
+                )
+                final_prompt = build_knowledge_augmented_prompt(merged_message, knowledge_chunks)
+                reply = get_deepseek_response(final_prompt, user_id, store_context=True, context_user_message=merged_message)
+            else:
+                logger.info(f"为用户 {user_id} 执行常规回复（无联网信息）。")
+                reply = get_deepseek_response(merged_message, user_id, store_context=True)
 
         # --- 发送最终回复 ---
         if reply:
@@ -2479,7 +4014,70 @@ def process_user_messages(user_id):
             # 如果是正常用户消息出错，记录日志并重新抛出异常（保持原有的错误处理逻辑）
             logger.error(f"用户消息处理失败 (用户: {user_id}): {str(e)}")
             raise
-        
+def _visible_reply_char_count(text):
+    return len(re.sub(r'\s+', '', str(text or '')))
+
+def _trim_text_to_visible_chars(text, max_chars):
+    text = str(text or '').strip()
+    if max_chars <= 0:
+        return ''
+    kept = []
+    visible_count = 0
+    for char in text:
+        if char.isspace():
+            if kept and (not kept[-1].isspace()):
+                kept.append(char)
+            continue
+        if visible_count >= max_chars:
+            break
+        kept.append(char)
+        visible_count += 1
+    return ''.join(kept).strip()
+
+def apply_reply_length_safety_limit(parts):
+    """发送前兜底，防止模型偶发刷屏；优先保留完整短句。"""
+    if not _reply_length_limit_enabled():
+        return parts
+
+    max_segments, max_chars = _get_reply_length_limits()
+    control_tokens = {'[tickle]', '[tickle_self]', '[recall]'}
+    limited_parts = []
+    text_segments = 0
+    used_chars = 0
+
+    for part in parts:
+        if part in control_tokens:
+            if len(limited_parts) < max_segments:
+                limited_parts.append(part)
+            continue
+
+        if text_segments >= max_segments:
+            break
+
+        remaining_chars = max_chars - used_chars
+        if remaining_chars <= 0:
+            break
+
+        part_chars = _visible_reply_char_count(part)
+        if part_chars <= remaining_chars:
+            candidate = str(part).strip()
+        else:
+            candidate = _trim_text_to_visible_chars(part, remaining_chars)
+
+        if not candidate:
+            break
+
+        limited_parts.append(candidate)
+        text_segments += 1
+        used_chars += _visible_reply_char_count(candidate)
+
+    if len(limited_parts) != len(parts) or sum(_visible_reply_char_count(p) for p in limited_parts if p not in control_tokens) < sum(_visible_reply_char_count(p) for p in parts if p not in control_tokens):
+        logger.warning(
+            f"回复长度兜底已生效：原始分段 {len(parts)} 条，发送 {len(limited_parts)} 条，文本约 {used_chars}/{max_chars} 字"
+        )
+
+    return limited_parts
+
 def send_reply(user_id, sender_name, username, original_merged_message, reply, is_system_message=False):
     """发送回复消息，可能分段发送，并管理发送标志。
     
@@ -2518,6 +4116,7 @@ def send_reply(user_id, sender_name, username, original_merged_message, reply, i
         if REMOVE_PARENTHESES:
             reply = remove_parentheses_and_content(reply)
         parts = split_message_with_context(reply)
+        parts = apply_reply_length_safety_limit(parts)
 
         if not parts:
             logger.warning(f"回复消息在分割/清理后为空，无法发送给 {user_id}。")
@@ -2536,7 +4135,7 @@ def send_reply(user_id, sender_name, username, original_merged_message, reply, i
             else:
                 message_actions.append(('text', part))
         
-        if emoji_path:
+        if emoji_path and (not _reply_length_limit_enabled() or len(message_actions) < _get_reply_length_limits()[0]):
             # 随机选择插入位置（0到len(message_actions)之间，包含末尾）
             insert_pos = random.randint(0, len(message_actions))
             message_actions.insert(insert_pos, ('emoji', emoji_path))
@@ -2619,10 +4218,10 @@ def send_reply(user_id, sender_name, username, original_merged_message, reply, i
                         time.sleep(random.uniform(4.0, 6.0))
                         logger.info(f"[DEBUG] 准备发送内容给 {user_id}: {repr(content[:100])}")
                         time.sleep(0.15)  # 短暂延时，让微信窗口稳定
+                        _record_bot_sent_text(user_id, content)
                         send_result = _wx_send_msg(user_id, content)
                         logger.info(f"[DEBUG] SendMsg返回结果: {send_result}, 内容长度: {len(content)}")
                         if send_result:
-                            _record_bot_sent_text(user_id, content)
                             logger.info(f"分段回复 {idx+1}/{len(message_actions)} 给 {sender_name}: {content[:50]}...")
                             if ENABLE_MEMORY and not is_system_message:
                                 log_ai_reply_to_memory(username, content)
@@ -2892,15 +4491,10 @@ def send_emoji(emotion: str) -> Optional[str]:
     return None
 
 def clean_up_temp_files ():
-    if os.path.isdir("wxautox文件下载"):
-        try:
-            shutil.rmtree("wxautox文件下载")
-        except Exception as e:
-            logger.error(f"删除目录 wxautox文件下载 失败: {str(e)}")
-            return
-        logger.info(f"目录 wxautox文件下载 已成功删除")
-    else:
-        logger.info(f"目录 wxautox文件下载 不存在，无需删除")
+    """Remove only temporary files owned by this repository."""
+    temp_dir = os.path.join(tempfile.gettempdir(), "wechatbot-native-captures")
+    if os.path.isdir(temp_dir):
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 def is_quiet_time():
     current_time = datetime.now().time()
@@ -4250,6 +5844,33 @@ def recurring_reminder_checker():
             time.sleep(60) # 出错后等待时间稍长
 
 # --- 检测是否需要联网搜索的函数 ---
+def should_skip_online_detection_fast(message: str) -> bool:
+    """
+    对明显不需要联网的短消息做本地快速判断，避免每条私聊都先调用一次模型。
+    返回 True 表示可以跳过 AI 联网检测。
+    """
+    text = str(message or "")
+    stripped = re.sub(r"^\[[^\]]+\]\s*", "", text).strip()
+    if not stripped:
+        return True
+
+    lowered = stripped.lower()
+    if re.search(r"https?://|www\.", lowered):
+        return False
+
+    strong_online_keywords = [
+        "天气", "新闻", "热搜", "股票", "股价", "基金", "汇率", "航班",
+        "官网", "网页", "网站", "链接", "网址", "搜索", "查一下", "帮我查",
+        "联网", "实时", "最新消息", "最新新闻", "最近新闻",
+        "weather", "news", "stock", "exchange rate", "official site",
+        "website", "search", "lookup", "latest news",
+    ]
+    if any(keyword in lowered for keyword in strong_online_keywords):
+        return False
+
+    return len(stripped) <= 120
+
+
 def needs_online_search(message: str, user_id: str) -> Optional[str]:
     """
     使用主 AI 判断用户消息是否需要联网搜索，并返回需要搜索的内容。
@@ -4262,6 +5883,10 @@ def needs_online_search(message: str, user_id: str) -> Optional[str]:
         Optional[str]: 如果需要联网搜索，返回需要搜索的内容；否则返回 None。
     """
     if not ENABLE_ONLINE_API:  # 如果全局禁用，直接返回 None
+        return None
+
+    if should_skip_online_detection_fast(message):
+        logger.info(f"快速判断用户 {user_id} 的消息不需要联网。")
         return None
 
     # 构建用于检测的提示词
@@ -4332,6 +5957,25 @@ def get_online_model_response(query: str, user_id: str) -> Optional[str]:
     try:
         logger.info(f"调用在线 API - 用户: {user_id}, 查询: '{query[:100]}...'")
         # 使用 online_client 调用在线模型
+        use_web_search_tool = bool(get_dynamic_config('ONLINE_USE_WEB_SEARCH_TOOL', globals().get('ONLINE_USE_WEB_SEARCH_TOOL', True)))
+        base_url = str(get_dynamic_config('ONLINE_BASE_URL', globals().get('ONLINE_BASE_URL', ONLINE_BASE_URL)) or ONLINE_BASE_URL)
+        if use_web_search_tool and _is_openai_api_base_url(base_url) and hasattr(online_client, "responses"):
+            search_context_size = str(get_dynamic_config('ONLINE_SEARCH_CONTEXT_SIZE', globals().get('ONLINE_SEARCH_CONTEXT_SIZE', 'medium')) or 'medium').strip().lower()
+            if search_context_size not in ('low', 'medium', 'high'):
+                search_context_size = 'medium'
+            response = online_client.responses.create(
+                model=str(get_dynamic_config('ONLINE_MODEL', globals().get('ONLINE_MODEL', ONLINE_MODEL)) or ONLINE_MODEL),
+                tools=[{"type": "web_search", "search_context_size": search_context_size}],
+                tool_choice="auto",
+                input=online_query_prompt,
+            )
+            reply = str(getattr(response, "output_text", "") or "").strip()
+            if not reply:
+                logger.warning(f"OpenAI web_search returned empty output text for user {user_id}")
+                return None
+            logger.info(f"OpenAI web_search response (user {user_id}): {reply[:500]}")
+            return reply
+
         response = _chat_completions_create(
             online_client,
             model=ONLINE_MODEL,
@@ -4374,167 +6018,51 @@ def monitor_memory_usage():
             gc.collect()
         time.sleep(600)
 
-def scheduled_restart_checker():
-    """
-    定时检查是否需要重启程序。
-    重启条件：
-    1. 已达到RESTART_INTERVAL_HOURS的运行时间
-    2. 在RESTART_INACTIVITY_MINUTES内没有活动，或活动结束后又等待了RESTART_INACTIVITY_MINUTES
-    3. 没有正在进行的短期提醒事件
-    4. 没有即将到来（5分钟内）的长期提醒或每日重复提醒事件
-    """
-    global program_start_time, last_received_message_timestamp # 引用全局变量
-
-    if not ENABLE_SCHEDULED_RESTART:
-        logger.info("定时重启功能已禁用。")
-        return
-
-    logger.info(f"定时重启功能已启用。重启间隔: {RESTART_INTERVAL_HOURS} 小时，不活跃期: {RESTART_INACTIVITY_MINUTES} 分钟。")
-
-    restart_interval_seconds = RESTART_INTERVAL_HOURS * 3600
-    inactivity_seconds = RESTART_INACTIVITY_MINUTES * 60
-
-    if restart_interval_seconds <= 0:
-        logger.error("重启间隔时间必须大于0，定时重启功能将不会启动。")
-        return
-    
-    # 初始化下一次检查重启的时间点
-    next_restart_time = program_start_time + restart_interval_seconds
-    restart_pending = False  # 标记是否处于待重启状态（已达到间隔时间但在等待不活跃期）
-
-    while True:
-        current_time = time.time()
-        time_since_last_activity = current_time - last_received_message_timestamp
-        
-        # 准备重启的三个条件检查
-        interval_reached = current_time >= next_restart_time or restart_pending
-        inactive_enough = time_since_last_activity >= inactivity_seconds
-        
-        # 只有在准备重启时才检查提醒事件，避免不必要的检查
-        if interval_reached and inactive_enough:
-            # 检查是否有正在进行的短期提醒
-            has_active_short_reminders = False
-            with timer_lock:
-                if active_timers:
-                    logger.info(f"当前有 {len(active_timers)} 个短期提醒进行中，等待它们完成后再重启。")
-                    has_active_short_reminders = True
-            
-            # 检查是否有即将到来的提醒（5分钟内）
-            has_upcoming_reminders = False
-            now = datetime.now()
-            five_min_later = now + dt.timedelta(minutes=5)
-            
-            with recurring_reminder_lock:
-                for reminder in recurring_reminders:
-                    target_dt = None
-                    
-                    # 处理长期一次性提醒
-                    if reminder.get('reminder_type') == 'one-off':
-                        try:
-                            target_dt = datetime.strptime(reminder.get('target_datetime_str'), '%Y-%m-%d %H:%M')
-                        except (ValueError, TypeError):
-                            continue
-                    
-                    # 处理每日重复提醒 - 需要结合当前日期计算今天的触发时间
-                    elif reminder.get('reminder_type') == 'recurring':
-                        try:
-                            time_str = reminder.get('time_str')
-                            if time_str:
-                                # 解析时间字符串获取小时和分钟
-                                reminder_time = datetime.strptime(time_str, '%H:%M').time()
-                                # 结合当前日期构建完整的目标时间
-                                target_dt = datetime.combine(now.date(), reminder_time)
-                                
-                                # 如果今天的触发时间已过，检查明天的触发时间是否在5分钟内
-                                # (极少情况：如果定时检查恰好在23:55-00:00之间，且有0:00-0:05的提醒)
-                                if target_dt < now:
-                                    target_dt = datetime.combine(now.date() + dt.timedelta(days=1), reminder_time)
-                        except (ValueError, TypeError):
-                            continue
-                    
-                    # 检查目标时间是否在5分钟内
-                    if target_dt and now <= target_dt <= five_min_later:
-                        reminder_type = "长期一次性" if reminder.get('reminder_type') == 'one-off' else "每日重复"
-                        display_time = target_dt.strftime('%Y-%m-%d %H:%M') if reminder.get('reminder_type') == 'one-off' else target_dt.strftime('%H:%M')
-                        logger.info(f"检测到5分钟内即将执行的{reminder_type}提醒，延迟重启。提醒时间: {display_time}")
-                        has_upcoming_reminders = True
-                        break
-            
-            # 如果没有提醒阻碍，则可以重启
-            if not has_active_short_reminders and not has_upcoming_reminders:
-                logger.warning(f"满足重启条件：已运行约 {(current_time - program_start_time)/3600:.2f} 小时，已持续 {time_since_last_activity/60:.1f} 分钟无活动，且没有即将执行的提醒。准备重启程序...")
-                try:
-                    # --- 执行重启前的清理操作 ---
-                    logger.info("定时重启前：保存聊天上下文...")
-                    with queue_lock:
-                        save_chat_contexts()
-                    
-                    # 保存用户计时器状态
-                    if get_dynamic_config('ENABLE_AUTO_MESSAGE', ENABLE_AUTO_MESSAGE):
-                        logger.info("定时重启前：保存用户计时器状态...")
-                        save_user_timers()
-                    
-                    if ENABLE_REMINDERS:
-                        logger.info("定时重启前：保存提醒列表...")
-                        with recurring_reminder_lock:
-                            save_recurring_reminders()
-                    
-                    # 关闭异步HTTP日志处理器
-                    if 'async_http_handler' in globals() and isinstance(async_http_handler, AsyncHTTPHandler):
-                        logger.info("定时重启前：关闭异步HTTP日志处理器...")
-                        async_http_handler.close()
-                    
-                    logger.info("定时重启前：执行最终临时文件清理...")
-                    clean_up_temp_files()
-                    
-                    logger.info("正在执行重启...")
-                    # 替换当前进程为新启动的 Python 脚本实例
-                    os.execv(sys.executable, ['python'] + sys.argv)
-                except Exception as e:
-                    logger.error(f"执行重启操作时发生错误: {e}", exc_info=True)
-                    # 如果重启失败，推迟下一次检查，避免短时间内连续尝试
-                    restart_pending = False
-                    next_restart_time = current_time + restart_interval_seconds 
-                    logger.info(f"重启失败，下一次重启检查时间推迟到: {datetime.fromtimestamp(next_restart_time).strftime('%Y-%m-%d %H:%M:%S')}")
-            elif has_upcoming_reminders:
-                # 有提醒即将执行，延长10分钟后再检查
-                logger.info(f"由于5分钟内有提醒将执行，延长重启时间10分钟。")
-                next_restart_time = current_time + 600  # 延长10分钟
-                restart_pending = True  # 保持待重启状态
-            else:
-                # 有短期提醒正在进行，稍后再检查
-                logger.info(f"由于有短期提醒正在进行，将在下一轮检查是否可以重启。")
-                restart_pending = True  # 保持待重启状态
-        elif interval_reached and not inactive_enough:
-            # 已达到间隔时间但最近有活动，设置待重启状态
-            if not restart_pending:
-                logger.info(f"已达到重启间隔({RESTART_INTERVAL_HOURS}小时)，但最近 {time_since_last_activity/60:.1f} 分钟内有活动，将在 {RESTART_INACTIVITY_MINUTES} 分钟无活动后重启。")
-                restart_pending = True
-            # 不更新next_restart_time，因为我们现在是等待不活跃期
-        elif current_time >= next_restart_time and not restart_pending:
-            # 第一次达到重启时间点
-            logger.info(f"已达到计划重启检查点 ({RESTART_INTERVAL_HOURS}小时)。距离上次活动: {time_since_last_activity/60:.1f}分钟 (不活跃阈值: {RESTART_INACTIVITY_MINUTES}分钟)。")
-            restart_pending = True  # 进入待重启状态
-        
-        # 每分钟检查一次条件
-        time.sleep(60)
-
 # 发送心跳的函数
+heartbeat_session_lock = threading.Lock()
+heartbeat_session = _create_local_http_session(pool_size=1)
+heartbeat_consecutive_failures = 0
+heartbeat_last_warning_time = 0
+
+def _reset_heartbeat_session():
+    global heartbeat_session
+    with heartbeat_session_lock:
+        try:
+            heartbeat_session.close()
+        except Exception:
+            pass
+        heartbeat_session = _create_local_http_session(pool_size=1)
+
 def send_heartbeat():
     """向Flask后端发送心跳信号"""
+    global heartbeat_consecutive_failures, heartbeat_last_warning_time
     heartbeat_url = f"{FLASK_SERVER_URL_BASE}/bot_heartbeat"
     payload = {
         'status': 'alive',
         'pid': os.getpid() # 发送当前进程PID，方便调试
     }
     try:
-        response = requests.post(heartbeat_url, json=payload, timeout=5)
+        with heartbeat_session_lock:
+            response = heartbeat_session.post(heartbeat_url, json=payload, timeout=5)
         if response.status_code == 200:
+            if heartbeat_consecutive_failures:
+                logger.info(f"心跳连接恢复 (PID: {os.getpid()})")
+            heartbeat_consecutive_failures = 0
             logger.debug(f"心跳发送成功至 {heartbeat_url} (PID: {os.getpid()})")
         else:
             logger.warning(f"发送心跳失败，状态码: {response.status_code} (PID: {os.getpid()})")
     except requests.exceptions.RequestException as e:
-        logger.error(f"发送心跳时发生网络错误: {e} (PID: {os.getpid()})")
+        heartbeat_consecutive_failures += 1
+        now = time.time()
+        if _is_local_socket_exhaustion_error(e):
+            if heartbeat_consecutive_failures == 1 or now - heartbeat_last_warning_time >= 30:
+                logger.warning(f"心跳连接暂时失败：本机端口复用/占用异常，已连续失败 {heartbeat_consecutive_failures} 次 (PID: {os.getpid()})")
+                heartbeat_last_warning_time = now
+        else:
+            if heartbeat_consecutive_failures == 1 or now - heartbeat_last_warning_time >= 30:
+                logger.error(f"发送心跳时发生网络错误: {e} (PID: {os.getpid()})")
+                heartbeat_last_warning_time = now
+        _reset_heartbeat_session()
     except Exception as e:
         logger.error(f"发送心跳时发生未知错误: {e} (PID: {os.getpid()})")
 
@@ -4660,17 +6188,34 @@ def main():
         #     logger.error(f"\033[31m无法初始化微信接口，请确保您安装的是微信3.9版本，并且已经登录！\033[0m")
         #     exit(1)
 
-        for user_name in user_names:
+        listener_failures = []
+        listener_successes = 0
+        for user_name in _get_runtime_listen_users():
             if user_name == ROBOT_WX_NAME:
-                logger.error(f"\033[31m您填写的用户列表中包含自己登录的微信昵称，请删除后再试！\033[0m")
+                logger.error(f"\033[31m监听列表或管理员账号中包含自己登录的微信昵称，请删除后再试！\033[0m")
                 exit(1)
-            ListenChat = _wx_add_listener(user_name)
+            try:
+                ListenChat = _wx_add_listener(user_name)
+            except Exception as exc:
+                listener_failures.append((user_name, str(exc)))
+                logger.error(
+                    "添加监听用户 %s 失败，已跳过该用户并继续启动: %s",
+                    user_name,
+                    exc,
+                    exc_info=True,
+                )
+                continue
             if ListenChat:
+                listener_successes += 1
                 logger.info(f"成功添加监听用户{ListenChat}")
             else:
+                listener_failures.append((user_name, "AddListenChat returned no chat"))
                 logger.error(f"\033[31m添加监听用户{user_name}失败，请确保您在用户列表填写的微信昵称/备注与实际完全匹配，并且不要包含表情符号和特殊符号，注意填写的不是自己登录的微信昵称!\033[0m")
-                exit(1)
-        logger.info("监听用户添加完成")
+        logger.info(
+            "监听用户添加完成: 成功 %s，失败 %s",
+            listener_successes,
+            len(listener_failures),
+        )
         
         # 初始化所有用户的自动消息计时器 - 总是初始化，以便功能开启时立即可用
         logger.info("正在加载用户自动消息计时器状态...")
@@ -4696,17 +6241,6 @@ def main():
         checker_thread.daemon = True
         checker_thread.start()
         logger.info("非活跃用户检查与消息处理线程已启动。")
-
-         # 启动定时重启检查线程 (如果启用)
-        global program_start_time, last_received_message_timestamp
-        program_start_time = time.time()
-        last_received_message_timestamp = time.time()
-        if False and ENABLE_SCHEDULED_RESTART:  # 暂时禁用定时重启功能
-            restart_checker_thread = threading.Thread(target=scheduled_restart_checker, name="ScheduledRestartChecker")
-            restart_checker_thread.daemon = True # 设置为守护线程，主程序退出时它也会退出
-            restart_checker_thread.start()
-            logger.info("定时重启检查线程已启动。")
-
         if ENABLE_MEMORY:
             memory_thread = threading.Thread(target=memory_manager, name="MemoryManager")
             memory_thread.daemon = True
@@ -4728,6 +6262,23 @@ def main():
         auto_message_thread.start()
         current_auto_msg_status = get_dynamic_config('ENABLE_AUTO_MESSAGE', ENABLE_AUTO_MESSAGE)
         logger.info(f"主动消息检查线程已启动 (当前状态: {'启用' if current_auto_msg_status else '禁用'})。")
+
+        jm_recommend_thread = threading.Thread(target=jm_daily_recommendation_checker, name="JmRecommendationChecker")
+        jm_recommend_thread.daemon = True
+        jm_recommend_thread.start()
+        current_jm_recommend_status = get_dynamic_config('ENABLE_JM_RECOMMENDATION', globals().get('ENABLE_JM_RECOMMENDATION', False))
+        logger.info(f"JM每日推荐线程已启动 (当前状态: {'启用' if current_jm_recommend_status else '禁用'})。")
+
+        notification_thread = threading.Thread(
+            target=local_notification_worker,
+            name="LocalNotificationWorker",
+            daemon=True,
+        )
+        notification_thread.start()
+        logger.info(
+            "本地通知队列线程已启动 (当前状态: %s)。",
+            "启用" if _notification_gateway_enabled() else "禁用",
+        )
         
         # 启动心跳线程
         heartbeat_th = threading.Thread(target=heartbeat_thread_func, name="BotHeartbeatThread", daemon=True)
@@ -4762,6 +6313,7 @@ def main():
         logger.critical(f"主程序发生严重错误: {str(e)}", exc_info=True)
     finally:
         logger.info("程序准备退出，执行清理操作...")
+        notification_worker_stop_event.set()
 
         # 保存用户计时器状态（如果启用了自动消息）
         if get_dynamic_config('ENABLE_AUTO_MESSAGE', ENABLE_AUTO_MESSAGE):
@@ -4793,6 +6345,11 @@ def main():
             except Exception as log_close_err:
                  logger.error(f"关闭异步日志处理器时出错: {log_close_err}")
 
+        if 'heartbeat_session' in globals():
+            try:
+                heartbeat_session.close()
+            except Exception:
+                pass
 
         # 恢复系统休眠设置
         try:

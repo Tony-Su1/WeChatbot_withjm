@@ -10,15 +10,21 @@ user_timers.json
 recurring_reminders.json
 Memory_Temp/
 CoreMemory/
+CustomerMemory/
+data/
+*.db
+*.sqlite
+*.sqlite3
 downloads/
 forum_data/
-wxautox文件缓存/
+KnowledgeBaseUploads/
 
 # Personal prompts and generated backups
 prompts/*
 !prompts/example.md
 !prompts/empty.md
 *.bak_*
+.pre_pull_backup_*/
 
 # Local legacy/source snapshots
 BACKUP.py

@@ -6,12 +6,14 @@ typing-extensions
 pyperclip
 pywin32
 openai==1.84.0
-pyautogui
 werkzeug
 psutil
 filelock
 requests
 beautifulsoup4
 lxml
-jmcomic==2.6.20
-img2pdf
+python-docx
+PyMuPDF
+pypdf
+openpyxl
+reportlab

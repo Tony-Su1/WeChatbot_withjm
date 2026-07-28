@@ -1,25 +1,13 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>登录 - WeChatBot</title>
+    <title>登录 - WeChatbot Lite</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <!-----------------------------------------------------------------------
-- Copyright (C) 2025, iwyxdxl
-- Licensed under GNU GPL-3.0 or higher, see the LICENSE file for details.
--
-- This file is part of WeChatBot.
-- WeChatBot is free software: you can redistribute it and/or modify
-- it under the terms of the GNU General Public License as published by
-- the Free Software Foundation, either version 3 of the License, or
-- (at your option) any later version.
--
-- WeChatBot is distributed in the hope that it will be useful,
-- but WITHOUT ANY WARRANTY; without even the implied warranty of
-- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-- GNU General Public License for more details.
--
-- You should have received a copy of the GNU General Public License
-- along with WeChatBot.  If not, see <http://www.gnu.org/licenses/>.
+- Copyright (C) 2026, Tony-Su1
+- Modified based on KouriChat/KouriChat.
+- Original project license and restrictions follow KouriChat/KouriChat.
+- See LICENSE for the project notice and attribution.
 ------------------------------------------------------------------------>
     <style>
         body {
@@ -27,7 +15,7 @@
             flex-direction: column;
             min-height: 100vh;
             margin: 0;
-            background-color: #f7f8fc;
+            background-color: #e8e8e6;
             font-family: Arial, sans-serif;
             align-items: center;
             justify-content: center;
@@ -40,7 +28,7 @@
             margin-bottom: 20px;
         }
         h1 {
-            color: #2c3e50;
+            color: #1f1f1f;
             font-size: 1.8em;
             text-align: center;
             margin: 0 0 10px 0;
@@ -72,18 +60,18 @@
             width: 100%;
             padding: 12px;
             margin-bottom: 15px;
-            border: 1px solid #ccc;
+            border: 1px solid #c9c9c7;
             border-radius: 4px;
             box-sizing: border-box;
             font-size: 16px;
         }
         input[type="password"]:focus {
-            border-color: #4CAF50;
-            box-shadow: 0 0 0 2px rgba(76, 175, 80, 0.2);
+            border-color: #ff7a32;
+            box-shadow: 0 0 0 3px rgba(255, 122, 50, 0.18);
             outline: none;
         }
         .btn {
-            background-color: #4caf50;
+            background-color: #ff7a32;
             color: white;
             padding: 12px 20px;
             border: none;
@@ -97,12 +85,12 @@
             box-sizing: border-box;
         }
         .btn:hover {
-            background-color: #45a049;
+            background-color: #e96523;
         }
         .legal-notice {
             margin-top: 30px;
             padding: 15px 20px;
-            background-color: #f7f8fc;
+            background-color: transparent;
             border-top: 1px solid #e0e0e0;
             text-align: center;
             font-size: 0.85em;
@@ -114,7 +102,7 @@
         }
         .legal-notice .legal-toggle {
             cursor: pointer;
-            color: #4caf50;
+            color: #e96523;
             font-weight: bold;
             margin-bottom: 10px;
             display: inline-block;
@@ -125,7 +113,7 @@
             font-size: 0.95em;
         }
         .legal-notice .legal-content a {
-            color: #4caf50;
+            color: #e96523;
             text-decoration: none;
         }
         .legal-notice .legal-content a:hover {
@@ -156,7 +144,7 @@
 </head>
 <body>
     <div class="header">
-        <h1>WeChatBot 网页编辑器登录</h1>
+        <h1>WeChatbot Lite 控制台登录</h1>
     </div>
 
     <div class="login-container">
@@ -176,28 +164,10 @@
     <div class="legal-notice">
         <div class="legal-toggle" id="toggleLegal">显示法律声明</div>
         <div class="legal-content" id="legalContent">
-            <p>
-                Modified based on the <strong>KouriChat</strong> project.<br>
-                原项目版权: Copyright (C) 2025, umaru<br>
-                修改版本版权: Copyright (C) 2025, iwyxdxl
-            </p>
-            <p>
-                本软件是自由软件，您可以根据 <a href="https://www.gnu.org/licenses/gpl-3.0.zh-cn.html" target="_blank">
-                GNU 通用公共许可证 第3版（或更高版本）</a> 的条款重新发布和修改本软件。
-            </p>
-            <p>
-                本软件按“现状”提供，不提供任何明示或暗示的担保（包括适销性或特定用途适用性）。<br>
-                如您未收到完整的许可证副本，请访问 <a href="https://www.gnu.org/licenses/gpl-3.0.zh-cn.html" target="_blank">
-                GNU GPL 3.0 中文版</a> 获取。
-            </p>
-            <p>
-                源代码获取：<br>
-                原项目源代码：<a href="https://github.com/KouriChat/KouriChat" target="_blank">https://github.com/KouriChat/KouriChat</a><br>
-                本项目源代码：<a href="https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE" target="_blank">https://github.com/iwyxdxl/WeChatBot_WXAUTO_SE</a>
-            </p>
-            <p>
-                本软件仅供学习和娱乐使用，请勿用于违法用途，否则产生的一切法律责任均与任何作者无关。
-            </p>
+            <p>本项目基于 <strong>KouriChat/KouriChat</strong> 二次开发，原项目版权为 Copyright (C) 2025, umaru。</p>
+            <p>新增及修改部分 Copyright (C) 2026, Tony-Su1，仅用于个人学习、研究、测试和本地自用。</p>
+            <p><a href="https://github.com/KouriChat/KouriChat" target="_blank">原项目</a> · <a href="https://github.com/Tony-Su1/WeChatbot_withjm" target="_blank">本项目</a></p>
+            <p>使用者需自行遵守相关许可证、平台规则与法律法规。</p>
         </div>
     </div>
     <script>
